@@ -2,26 +2,28 @@
 
     docker compose exec batch /app/.venv/bin/python -m scripts.check_idempotency
 
-Corre dos veces seguidas cada trabajo que lee de la capa bronce (la zona
-cruda) y escribe en las capas silver y gold, y compara el contenido de
-cada tabla antes y después de la segunda corrida:
+Corre dos veces seguidas el orquestador del almacén (warehouse.run: bronze
+→ silver → pruebas → gold → pruebas) y compara el contenido de cada tabla
+antes y después de la segunda corrida:
 
-  1. Primera pasada: deja todo al día (si había algo pendiente, aquí se
+  1. Primera corrida: deja todo al día (si había algo pendiente, aquí se
      carga).
   2. Foto A: número de filas y huella (md5 de todas las filas) de cada
-     tabla de silver, de gold y de control.etl_loaded_file.
-  3. Segunda pasada: los mismos trabajos, en el mismo orden.
-  4. Foto B y comparación: si son iguales, termina con OK.
+     tabla de bronze, silver y gold, y de control.etl_loaded_file.
+  3. Segunda corrida, igual a la primera.
+  4. Foto B y comparación: si son iguales, termina con OK. Lo importante
+     es gold: es lo que ve el dashboard.
 
-Los trabajos que llaman a APIs externas (lyrics_fetcher, video_finder,
-stats_snapshot y comments_producer) no entran: traen datos en vivo, así
-que una segunda llamada puede traer datos nuevos de verdad. Su
-idempotencia está en su estado: no repiten lo que ya hicieron (sha256,
-marcas de agua, video_checked_at).
+Los trabajos de ingesta (lyrics_fetcher, video_finder, stats_snapshot y
+comments_producer) no entran: llaman a APIs con datos en vivo, así que una
+segunda llamada puede traer datos nuevos de verdad. Su idempotencia está
+en su estado: no repiten lo que ya hicieron (sha256, marcas de agua,
+video_checked_at).
 
-Si comments_producer trajo comentarios nuevos entre las dos pasadas, la
-segunda los carga y la prueba lo reporta como diferencia en fact_comment;
-basta con volver a correrla.
+Si comments_producer dejó comentarios nuevos en la zona de aterrizaje
+entre las dos corridas, la segunda los carga y la prueba lo reporta como
+diferencia en bronze.youtube_comment y fact_comment; basta con volver a
+correrla.
 """
 
 import subprocess
@@ -35,20 +37,12 @@ from common.jobs import pg_params, setup_logging
 JOB = "check_idempotency"
 PYTHON = sys.executable
 
-# En el orden del crontab: bronce → silver → gold.
-JOBS = [
-    "ingestion.chart_loader",          # raw/charts → dimensiones y fact_chart_week
-    "transform.lyrics_processor",      # raw/lyrics → letra y sentimiento en dim_song
-    "transform.comments_processor",    # raw/comments → fact_comment
-    "transform.aggregate_week",        # fact_comment → song_week_reaction
-    "transform.retention",             # borra lo de 29 días o más
-    "delivery.model.train",            # v_model_dataset → model_run y model_prediction
-]
+JOBS = ["warehouse.run"]   # el orquestador corre todos los pasos en orden
 
 TABLES_SQL = """
     SELECT table_schema, table_name FROM information_schema.tables
     WHERE table_type = 'BASE TABLE'
-      AND (table_schema IN ('silver', 'gold')
+      AND (table_schema IN ('bronze', 'silver', 'gold')
            OR (table_schema = 'control' AND table_name = 'etl_loaded_file'))
     ORDER BY table_schema, table_name
 """
@@ -78,9 +72,9 @@ def main() -> None:
     started = time.monotonic()
     log.info("inicio; trabajos=%d", len(JOBS))
     with psycopg.connect(**pg_params(), connect_timeout=10, autocommit=True) as conn:
-        run_jobs(log, "primera pasada")
+        run_jobs(log, "primera corrida")
         before = snapshot(conn)
-        run_jobs(log, "segunda pasada")
+        run_jobs(log, "segunda corrida")
         after = snapshot(conn)
 
     diffs = []

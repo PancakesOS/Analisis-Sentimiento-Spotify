@@ -18,7 +18,7 @@ ui.hero("Pregunta 5 · Permanencia en el chart", "¿Aguanta más una letra alegr
 summary = data.query("SELECT * FROM v_p5")
 songs = data.query("SELECT * FROM v_song_longevity WHERE lyrics_sentiment IS NOT NULL")
 if summary.empty:
-    ui.empty("Sin letras analizadas todavía", "lyrics_processor corre cada hora.")
+    ui.empty("Sin letras analizadas todavía", "El orquestador las analiza en cuanto llegan.")
     st.stop()
 
 summary["group"] = summary["lyrics_sentiment"].map(ui.SENTIMENT_ES)
@@ -79,12 +79,10 @@ cols = st.columns(3, gap="medium")
 for col, code in zip(cols, ["POS", "NEU", "NEG"]):
     with col:
         top = songs[songs["lyrics_sentiment"] == code].nlargest(5, "weeks_on_chart")
-        st.markdown(f"**Letra {ui.SENTIMENT_ES[code].lower()}**")
-        st.dataframe(top[["track_name", "main_artist", "weeks_on_chart"]], hide_index=True,
-                     width="stretch",
-                     column_config={"track_name": "Canción", "main_artist": "Artista",
-                                    "weeks_on_chart": st.column_config.NumberColumn("Semanas",
-                                                                                   format="%d")})
+        color = ui.SENTIMENT_COLORS[ui.SENTIMENT_ES[code]]
+        st.html(ui.toplist(f"Letra {ui.SENTIMENT_ES[code].lower()}", color,
+                           [(r.track_name, r.main_artist, f"{int(r.weeks_on_chart)} sem.")
+                            for r in top.itertuples()]))
 
 still = int(summary["still_on_chart"].sum())
 ui.callout(f"<b>Ojo con las que siguen en el chart.</b> {still} canciones con letra analizada "

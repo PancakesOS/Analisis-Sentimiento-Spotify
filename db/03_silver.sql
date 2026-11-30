@@ -1,5 +1,5 @@
 -- =====================================================================
--- 02_star.sql · Modelo estrella
+-- 03_silver.sql · Capa silver: el modelo estrella
 -- =====================================================================
 -- Dimensiones, tabla puente y tablas de hechos de la sección 7 c del RFC.
 --
@@ -7,8 +7,7 @@
 --   Hechos:      fact_chart_week    (canción × semana del chart)
 --                fact_comment       (un comentario principal)
 --                fact_video_daily   (snapshot periódico video × día)
---                song_week_reaction (agregado canción × semana; capa gold)
---   Todo lo demás vive en la capa silver.
+--   (El agregado song_week_reaction está en la capa gold: 04_gold.sql.)
 --
 --   * Todas las dimensiones son SCD tipo 1: un cambio sobrescribe el
 --     valor y actualiza updated_at. La historia del chart y de las
@@ -19,8 +18,7 @@
 --   * Ninguna FK lleva ON DELETE CASCADE.
 -- =====================================================================
 
-SET search_path TO silver, gold, control, public;   -- las tablas de este archivo van a silver,
-                                                   -- salvo song_week_reaction, que va a gold
+SET search_path TO silver, gold, control, public;   -- las tablas de este archivo van a silver
 
 
 
@@ -278,37 +276,3 @@ CREATE TABLE IF NOT EXISTS fact_video_daily (
 
 CREATE INDEX IF NOT EXISTS fact_video_daily_song_key_idx ON fact_video_daily (song_key);
 
-
--- ---------------------------------------------------------------------
--- song_week_reaction. Grano: una canción en una semana del chart
--- (agregado de fact_comment sin los descartados).
---   * pct_pos, pct_neu y pct_neg son proporciones de 0 a 1 que suman 1.
---   * avg_score es el promedio de score, de -1 a 1.
---   * dominant_emotion: la emoción más frecuente sin contar "others".
---   * aggregate_week la recalcula desde cero (DELETE + INSERT de cada
---     pareja canción–semana), así que correrla dos veces da lo mismo. Es
---     lo único que queda de los comentarios después de los 30 días.
---   * last_ingested_at: el ingested_at más reciente de los comentarios
---     con que se calculó. Si llega un comentario más nuevo de la misma
---     pareja, aggregate_week sabe que debe recalcularla.
--- ---------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS gold.song_week_reaction (
-    week_key         integer      NOT NULL,
-    song_key         integer      NOT NULL,
-    n_comments       integer      NOT NULL,
-    pct_pos          numeric(5,4) NOT NULL,
-    pct_neu          numeric(5,4) NOT NULL,
-    pct_neg          numeric(5,4) NOT NULL,
-    avg_score        numeric(5,4) NOT NULL,
-    dominant_emotion text,
-    updated_at       timestamptz  NOT NULL DEFAULT now(),
-    last_ingested_at timestamptz  NOT NULL,
-    CONSTRAINT song_week_reaction_pkey       PRIMARY KEY (week_key, song_key),
-    CONSTRAINT song_week_reaction_week_fkey  FOREIGN KEY (week_key) REFERENCES dim_date (date_key),
-    CONSTRAINT song_week_reaction_song_fkey  FOREIGN KEY (song_key) REFERENCES dim_song (song_key),
-    CONSTRAINT song_week_reaction_n_check    CHECK (n_comments > 0),
-    CONSTRAINT song_week_reaction_pct_check  CHECK (
-        pct_pos BETWEEN 0 AND 1 AND pct_neu BETWEEN 0 AND 1 AND pct_neg BETWEEN 0 AND 1
-    ),
-    CONSTRAINT song_week_reaction_score_check CHECK (avg_score BETWEEN -1 AND 1)
-);

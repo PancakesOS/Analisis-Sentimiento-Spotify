@@ -13,7 +13,7 @@ Corregir el video de una canción (queda como video_match = 'manual'):
 
 Al corregirlo, comments_producer empieza a leer el video nuevo en su
 siguiente ciclo. Los comentarios del video anterior ya no pertenecen a
-ninguna canción, así que comments_processor los descarta (RFC, sección
+ninguna canción, así que silver/fact_comment.py los descarta (RFC, sección
 7 c: SCD tipo 1 en dim_song).
 
 Medir el criterio de éxito (20 canciones al azar del top 50 vigente;

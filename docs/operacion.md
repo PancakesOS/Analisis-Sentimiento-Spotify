@@ -9,34 +9,48 @@ Cuando algo parece estar mal, en este orden:
 ```bash
 docker compose ps                                                        # 1. ¿los 6 servicios están arriba?
 docker compose exec batch /app/.venv/bin/python -m scripts.status        # 2. ¿cada trabajo corrió, cuándo y con errores?
-docker compose exec batch /app/.venv/bin/python -m scripts.verify        # 3. ¿la base cuadra con el crudo? (12 revisiones)
+docker compose exec batch /app/.venv/bin/python -m scripts.verify        # 3. ¿la base cuadra con la zona de aterrizaje? (13 revisiones)
 tail -n 20 logs/<trabajo>.log                                            # 4. el detalle del trabajo que falló
 cat logs/cron_errors.log                                                 # 5. lo que un trabajo escribió a la salida de errores
 ```
 
-En el dashboard, la página «Calidad de los datos» muestra la antigüedad del último dato de cada fuente, y la barra lateral avisa si falta descargar un chart.
+En el dashboard, la página «Calidad de los datos» muestra la antigüedad del último dato de cada fuente y el registro de la última corrida del orquestador (cada paso y cada prueba de datos); la barra lateral avisa si falta descargar un chart.
 
 ## 2. Logs
 
 Cada trabajo escribe en `logs/<trabajo>.log` (carpeta montada desde la Mac, así que se lee sin entrar al contenedor), con el formato de la sección 7 f del RFC:
 
 ```text
-2026-11-24T19:46:01-0600 INFO comments_processor: fin; duracion=5s leidos=164419 insertados=20 descartados=164399 (vacio=54, cancion_en_ingles=164345) lotes=1 comentarios_por_segundo=19 errores=0
+2026-11-29T20:07:31-0600 INFO warehouse: paso=silver.fact_comment estado=ok leidas=910284 escritas=9 rechazadas=339 duracion=8.9s
+2026-11-29T20:07:31-0600 INFO warehouse: prueba=chart_rank_valido ok (0.0s)
+2026-11-29T20:07:32-0600 INFO warehouse: fin; corrida=1 duracion=20.7s errores=0 resultado=ok
 ```
+
+El orquestador escribe en `logs/warehouse.log` una línea por paso y por prueba de datos; los trabajos de ingesta, cada uno en su log (`video_finder.log`, `comments_producer.log`…).
 
 - **Cada corrida deja una línea de `inicio` y una de `fin`.** La de fin trae la duración, lo leído, cargado y descartado (con el motivo), la cuota y `errores=`. Una corrida sin línea de fin se interrumpió (el contenedor se detuvo o la Mac se apagó a la mitad).
 - **Niveles:** `INFO` para lo normal; `WARNING` para algo que se manejó solo (un archivo con lugares faltantes, una corrida omitida porque otra seguía en curso); `ERROR` para algo que no se pudo hacer y se reintenta después.
 - **Nunca se escribe el texto de un comentario ni la API key en un log.** Los comentarios solo se cuentan (política de 30 días de YouTube) y la key se reemplaza por `***` en cualquier mensaje de error.
 - **`logs/cron_errors.log`** junta lo que cualquier trabajo de cron escribió a la salida de errores (por ejemplo, una traza de Python que no alcanzó a llegar a su log). Debe estar vacío.
+- **El registro de corridas (`control.etl_run`)** guarda lo mismo en la base: cada paso de cada corrida con su hora de inicio y de fin, su estado y sus filas leídas, escritas y rechazadas. Las pruebas de datos guardan además una muestra de las filas malas:
+
+    ```sql
+    SELECT step, status, started_at, rows_read, rows_written, rows_rejected
+    FROM control.etl_run
+    WHERE run_id = (SELECT max(run_id) FROM control.etl_run WHERE layer = 'bronze')
+    ORDER BY started_at;
+    ```
+
 - **`scripts/status.py`** resume todos los logs en una tabla: último fin de cada trabajo, hace cuánto, si terminó con errores, cuántos ERROR y WARNING en 24 horas, y marca como `ATRASADO` el que no ha corrido cuando le tocaba.
 
 ## 3. Pruebas
 
 | Tipo | Qué cubre | Cómo se corre |
 |---|---|---|
-| **Pruebas unitarias** (67, en `tests/`) | Normalización de títulos, artistas y sellos (incluidos los nombres con coma); validación del CSV del chart; elección del video oficial; mensaje de Kafka sin datos del autor; reintentos de la API ante respuestas cortadas o sin red, sin mostrar la key; versión de consenso de la letra; validación de comentarios y lectura por byte; variables y huella del modelo; métricas de la validación manual; aviso de chart atrasado. Usan casos reales («Suzuki», «BbY WOW», «Tyler, The Creator») y no llaman a ninguna API. | `docker compose exec batch /app/.venv/bin/python -m unittest discover -s tests -t .` (o `uv run python -m unittest discover -s tests -t .` en la Mac) |
-| **Conciliación** (`scripts/verify.py`, 12 revisiones) | Que la base cuadre con la carpeta de entrada y con el bronce: archivos, filas por semana, copias con su sha256, canciones y artistas, URI, cuota, privacidad, letras, comentarios, reacción semanal, vistas y capas | `docker compose exec batch /app/.venv/bin/python -m scripts.verify` |
-| **Idempotencia** (`scripts/check_idempotency.py`) | Que correr la carga dos veces deje cada tabla idéntica (filas y md5) | `docker compose exec batch /app/.venv/bin/python -m scripts.check_idempotency` |
+| **Pruebas unitarias** (76, en `tests/`) | Orden de los pasos del orquestador por sus dependencias, el grupo del chart junto y que cada prueba de datos explique qué hace y por qué; normalización de títulos, artistas y sellos (incluidos los nombres con coma); validación del CSV del chart; elección del video oficial; mensaje de Kafka sin datos del autor; reintentos de la API ante respuestas cortadas o sin red, sin mostrar la key; versión de consenso de la letra; validación de comentarios y lectura por byte; variables y huella del modelo; métricas de la validación manual; aviso de chart atrasado. Usan casos reales («Suzuki», «BbY WOW», «Tyler, The Creator») y no llaman a ninguna API. | `docker compose exec batch /app/.venv/bin/python -m unittest discover -s tests -t .` (o `uv run python -m unittest discover -s tests -t .` en la Mac) |
+| **Pruebas de datos** (10, en `warehouse/data_tests/`) | Filas malas en bronze, silver y gold: rank inválido, semanas incompletas, probabilidades que no suman 1, retención, datos del autor, descartes pendientes, fechas futuras, artista principal, vistas que bajan, proporciones de la reacción. 7 bloquean gold si fallan y 3 avisan (ver docs/data_warehouse.md) | Corren solas en cada corrida del orquestador; el resultado queda en `control.etl_run` |
+| **Conciliación** (`scripts/verify.py`, 13 revisiones) | Que la base cuadre con la carpeta de entrada y la zona de aterrizaje: archivos, filas por semana, copias con su sha256, canciones y artistas, URI, cuota, privacidad, letras, comentarios (aterrizaje → bronze → silver), reacción semanal, vistas, capas y la última corrida | `docker compose exec batch /app/.venv/bin/python -m scripts.verify` |
+| **Idempotencia** (`scripts/check_idempotency.py`) | Que correr el orquestador dos veces deje cada tabla de bronze, silver y gold idéntica (filas y md5) | `docker compose exec batch /app/.venv/bin/python -m scripts.check_idempotency` |
 | **Instalación desde cero** | Que un clon nuevo levante y cree las capas solo | Ver la sección 6 |
 | **Validación manual** | Calidad del sentimiento (100 comentarios etiquetados) y del video elegido (20 revisados) | `scripts.label_sentiment` y `scripts.review_videos --revisar` |
 
@@ -82,7 +96,7 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
 
 ### Un CSV del chart se rechazó
 
-- **Cómo se nota:** `ERROR chart_loader: <archivo> rechazado: <motivo>. No se carga…` en `chart_loader.log`; `status = 'rejected'` en `etl_loaded_file` con el motivo en `detail`. El dashboard sigue mostrando la última semana buena.
+- **Cómo se nota:** `ERROR warehouse: <archivo> rechazado: <motivo>. No se carga nada de él…` en `warehouse.log`; `status = 'rejected'` en `etl_loaded_file` con el motivo en `detail`, y sus filas cuentan como rechazadas en `control.etl_run`. El dashboard sigue mostrando la última semana buena.
 
     ```bash
     docker compose exec postgres psql -U admin -d pulso -c "SELECT file_name, status, detail FROM etl_loaded_file WHERE status = 'rejected';"
@@ -90,7 +104,7 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
 
 - **Qué hacer según el motivo:**
   - nombre con una fecha que no es jueves, o archivo incompleto: volver a descargarlo con el botón oficial y dejarlo en `data/landing/charts/`; como el contenido cambia, su sha256 es otro y se carga solo en menos de 15 minutos;
-  - Spotify cambió las columnas: ajustar `EXPECTED_HEADER` y el lector en `ingestion/chart_loader.py`, agregar la prueba con el encabezado nuevo, reconstruir (`docker compose up -d --build`) y volver a dejar el archivo.
+  - Spotify cambió las columnas: ajustar `EXPECTED_HEADER` y el lector en `warehouse/silver/chart_file.py`, agregar la prueba con el encabezado nuevo, reconstruir (`docker compose up -d --build`) y volver a dejar el archivo.
 
 ### Falta descargar el chart de una semana
 
@@ -106,7 +120,7 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
     docker compose exec batch /app/.venv/bin/python -m scripts.review_videos --set spotify:track:XXXXXXXXXXXXXXXXXXXXXX VIDEO_ID
     ```
 
-  En la siguiente hora, `aggregate_week` descarta los comentarios del video anterior y recalcula sus semanas, y el *poller* empieza a leer el correcto.
+  En la siguiente corrida del orquestador (15 minutos), `silver/fact_comment.py` descarta los comentarios del video anterior y `gold/song_week_reaction.sql` recalcula sus semanas; el *poller* empieza a leer el video correcto.
 
 ### LRCLIB no responde
 
@@ -128,13 +142,19 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
 ### Un trabajo falló a la mitad
 
 - **Cómo se nota:** su log tiene `inicio` sin `fin`, o `fin` con `errores=` mayor que 0.
-- **Qué hacer:** nada, o correrlo a mano para no esperar a la siguiente hora:
+- **Cómo se ve en el registro:** el paso queda con estado `error` en `control.etl_run`, con el mensaje en `detail`, y los pasos que dependen de él quedan `omitido`.
+- **Qué hacer:** nada, o correr el orquestador a mano para no esperar 15 minutos:
 
     ```bash
-    docker compose exec batch sh -c 'cd /app && /app/.venv/bin/python -m transform.comments_processor'
+    docker compose exec batch /app/.venv/bin/python -m warehouse.run
     ```
 
-  Cada trabajo trabaja por transacciones y guarda su avance solo después del COMMIT: lo que quedó a medias se repite completo y sin duplicados.
+  Cada paso trabaja por transacciones y avanza su punto de control en la misma transacción que sus datos: lo que quedó a medias se repite completo y sin duplicados.
+
+### Una prueba de datos falló
+
+- **Cómo se nota:** `ERROR warehouse: prueba=<nombre> FALLÓ (bloquea)` en `warehouse.log`, estado `fallo` en `control.etl_run` (con una muestra de las filas malas en `detail`), y en la página de Calidad. Si la prueba bloquea, los pasos de gold de esa corrida quedan `omitido`: el dashboard sigue con la última versión buena.
+- **Qué hacer:** cada prueba dice en su archivo (`warehouse/data_tests/`) qué buscar y qué hacer; por ejemplo, `comment_retencion` se arregla corriendo `transform.retention`. Una vez corregido, la siguiente corrida actualiza gold sola.
 
 ### «Otra corrida de … sigue en curso; esta se omite»
 
@@ -145,13 +165,14 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
 
 | Revisión | Qué significa una diferencia | Qué hacer |
 |---|---|---|
-| 1–3 (archivos, filas, copias) | Un CSV no se cargó o su copia en el bronce no cuadra | Ver `chart_loader.log`; si el archivo es válido, volver a dejarlo |
-| 4–6 (canciones, artistas, URI) | La carga del chart dejó algo inconsistente | Correr `chart_loader` a mano y volver a verificar; si sigue, es un error de código |
+| 1–3 (archivos, filas, copias) | Un CSV no se cargó o su copia no cuadra | Ver `warehouse.log`; si el archivo es válido, volver a dejarlo |
+| 4–6 (canciones, artistas, URI) | La carga del chart dejó algo inconsistente | Correr `warehouse.run` a mano y volver a verificar; si sigue, es un error de código |
 | 7 (YouTube) | Un día pasó el tope de cuota, un mensaje trae campos del autor o hay crudo de más de 30 días | Lo último se arregla corriendo `transform.retention`; lo del autor es un error de código que hay que corregir antes de seguir |
-| 8 (letras) | Falta el crudo de una letra o la cobertura está debajo de la meta | Esperar a que termine `lyrics_fetcher`; si falta un crudo, `lyrics_processor` regresa la canción a pendiente sola |
-| 9 (comentarios) | Hay comentarios en el crudo procesado que no están en la base | Correr `transform.comments_processor`; si persiste, revisar su log |
-| 10 (reacción) | Hay parejas canción–semana sin recalcular | Correr `transform.aggregate_week` |
-| 11–12 (vistas y capas) | Una vista no existe o una tabla quedó fuera de su capa | Volver a aplicar `db/03_views.sql` (ver sección 6) |
+| 8 (letras) | Falta la respuesta de LRCLIB en bronze o la cobertura está debajo de la meta | Esperar a que termine `lyrics_fetcher`; si falta en bronze, `silver/dim_song_lyrics.py` regresa la canción a pendiente sola |
+| 9 (comentarios) | Líneas de la zona de aterrizaje que no están en bronze, o comentarios válidos de bronze que no están en silver | Correr `warehouse.run`; si persiste, revisar `warehouse.log` |
+| 10 (reacción) | Hay parejas canción–semana sin recalcular | Correr `warehouse.run` |
+| 11–12 (vistas y capas) | Una vista no existe o una tabla quedó fuera de su capa | Correr `warehouse.run`: vuelve a crear las vistas de gold |
+| 13 (última corrida) | La última corrida tuvo un paso con error o una prueba que bloquea falló | Ver `control.etl_run` y `warehouse.log` |
 
 ### La imagen de Docker no se construye
 
@@ -164,7 +185,7 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
 
 ## 5. Respaldo y recuperación
 
-- **El bronce es la primera red de seguridad.** Guarda cada archivo tal como llegó, así que plata y oro se pueden reconstruir sin volver a llamar a las APIs: los CSV del chart están en `data/landing/charts/`, las letras en `raw/lyrics/` y los comentarios de los últimos 29 días en `raw/comments/`.
+- **La zona de aterrizaje y bronze son la primera red de seguridad.** Guardan cada registro tal como llegó, así que silver y gold se pueden reconstruir sin volver a llamar a las APIs: los CSV del chart están en `data/landing/charts/` y `bronze.chart_record`, las letras en `raw/lyrics/` y `bronze.lyrics_response`, y los comentarios de los últimos 29 días en `raw/comments/` y `bronze.youtube_comment`.
 - **Lo único que no se puede volver a pedir** son las fotos diarias de vistas (`fact_video_daily`): la API solo da el total de hoy. Por eso conviene un respaldo de la base cada semana (por ejemplo, el viernes, al descargar el chart):
 
     ```bash
@@ -185,13 +206,7 @@ Regla general: **casi todo se recupera solo.** Cada trabajo guarda hasta dónde 
 
 ## 6. Cambios en el esquema y pruebas desde cero
 
-- **Los archivos de `db/` solo corren cuando el volumen de PostgreSQL está vacío.** Para aplicar un cambio de vistas a una base que ya existe:
-
-    ```bash
-    docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U admin -d pulso < db/03_views.sql
-    ```
-
-  Las tablas usan `CREATE TABLE IF NOT EXISTS`, así que un cambio de columnas en una base existente necesita su `ALTER TABLE`, que se documenta en el README.
+- **Los archivos de `db/` solo corren cuando el volumen de PostgreSQL está vacío.** Las vistas no están ahí: son pasos de `warehouse/gold/`, así que un cambio en una vista se aplica solo en la siguiente corrida del orquestador (`CREATE OR REPLACE VIEW`; si cambiaron las columnas, la vuelve a crear). Las tablas usan `CREATE TABLE IF NOT EXISTS`, así que un cambio de columnas en una base existente necesita su `ALTER TABLE`, que se documenta en el README.
 - **Probar una instalación desde cero sin tocar el sistema real:** otro nombre de proyecto, que crea sus propios volúmenes, con una API key falsa para no gastar cuota (la variable de la terminal tiene prioridad sobre `.env`):
 
     ```bash

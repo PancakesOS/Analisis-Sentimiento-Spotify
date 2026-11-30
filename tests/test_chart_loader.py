@@ -1,4 +1,4 @@
-"""Pruebas de la validación de ingestion/chart_loader.py (no necesitan la base).
+"""Pruebas de la validación del chart en warehouse/silver/chart_file.py (no necesitan la base).
 
 Los CSV de Spotify no están en el repo, así que las pruebas arman un
 chart de 200 filas a partir de una fila con el formato real.
@@ -9,7 +9,8 @@ chart de 200 filas a partir de una fila con el formato real.
 import unittest
 from datetime import date
 
-from ingestion.chart_loader import CHART_ROWS, InvalidFile, missing_ranks, parse_chart, parse_week
+from warehouse.silver.chart_file import (CHART_ROWS, InvalidFile, missing_ranks, parse_chart,
+                                        parse_week)
 
 HEADER = "rank,uri,artist_names,track_name,source,peak_rank,previous_rank,weeks_on_chart,streams"
 

@@ -12,16 +12,15 @@ El diseño está en el RFC, [docs/rfc.md](docs/rfc.md), y el diagrama del flujo 
 
 ## Estado
 
-Todas las etapas del RFC funcionan de principio a fin. Desde el 21 de noviembre de 2026 el sistema junta comentarios y estadísticas; lo que falta es tiempo para acumular semanas de comentarios.
+Todas las etapas del RFC funcionan de principio a fin. Desde el 21 de noviembre de 2026 el sistema junta comentarios y estadísticas.
 
 | Etapa | Qué funciona |
 |---|---|
-| Chart | `chart_loader` carga los CSV del chart (54 semanas, del 6 de noviembre de 2025 al 12 de noviembre de 2026) |
-| Letras | `lyrics_fetcher` (LRCLIB) y `lyrics_processor` (sentimiento por estrofa): 658 de 663 canciones con letra (99 %) |
-| YouTube | `youtube_client` con control de cuota, `video_finder`, `stats_snapshot`, `comments_producer` + Kafka + `consumer` |
-| Comentarios | `comments_processor` (sentimiento y emoción con pysentimiento) y `aggregate_week` |
+| Ingesta | Chart (CSV descargados a mano: 56 semanas, del 6 de noviembre de 2025 al 26 de noviembre de 2026), `lyrics_fetcher` (LRCLIB), `youtube_client` con control de cuota, `video_finder`, `stats_snapshot`, `comments_producer` + Kafka + `consumer` |
+| Almacén | Capas `bronze`, `silver` y `gold`, cada una en su esquema; un archivo de transformación por tabla en `warehouse/`, que el orquestador corre en el orden de sus dependencias, con 10 pruebas de datos y un registro de corridas ([docs/data_warehouse.md](docs/data_warehouse.md)) |
+| Análisis | Sentimiento y emoción con pysentimiento, de 745,000 comentarios y de las letras (673 de 676 canciones con letra) |
 | Entrega | Vistas `v_p1` a `v_p7`, dashboard en Streamlit y modelo de regresión logística |
-| Operación | `retention` (30 días), `scripts/verify.py` (12 revisiones), `scripts/check_idempotency.py` y pruebas |
+| Operación | `retention` (30 días), `scripts/verify.py` (13 revisiones), `scripts/check_idempotency.py`, `scripts/status.py`, 76 pruebas y el manual de operación ([docs/operacion.md](docs/operacion.md)) |
 
 ## Cómo correrlo desde cero
 
@@ -62,25 +61,23 @@ Requisitos: Docker Desktop (o Docker Engine con Compose v2) y git.
 
 Al arrancar, el contenedor `batch`:
 
-1. carga los CSV en cuanto PostgreSQL está listo;
-2. en segundo plano, corre una vez cada trabajo, en orden: busca el video oficial de las canciones del top 50, toma la primera foto de estadísticas, busca las letras y calcula su sentimiento (unos 15 minutos para ~660 canciones), analiza los comentarios que ya estén en el crudo, agrega la reacción por semana y entrena el modelo si ya hay datos suficientes;
+1. corre una vez el orquestador del almacén (`warehouse.run`) en cuanto PostgreSQL está listo: carga los CSV a bronze y a silver y crea las vistas de gold;
+2. en segundo plano busca el video oficial de las canciones del top 50, toma la primera foto de estadísticas y busca las letras, y vuelve a correr el orquestador, que calcula el sentimiento de las letras (unos 15 minutos para ~660 canciones), analiza los comentarios que ya estén en la zona de aterrizaje, agrega la reacción por semana y entrena el modelo si ya hay datos suficientes;
 3. deja cron encendido con los horarios de la tabla.
 
-`comments_producer` empieza a leer los comentarios de esos videos y los publica en Kafka, y `consumer` los guarda en la zona cruda. A partir de ahí, los comentarios nuevos se analizan cada hora. Las páginas de letras (P3 y P5) tienen datos desde el primer arranque; las de comentarios se llenan conforme avanza la carga histórica, que la cuota de YouTube reparte en varios días.
+`comments_producer` empieza a leer los comentarios de esos videos y los publica en Kafka, y `consumer` los deja en la zona de aterrizaje. A partir de ahí, el orquestador los analiza cada 15 minutos. Las páginas de letras (P3 y P5) tienen datos desde el primer arranque; las de comentarios se llenan conforme avanza la carga histórica, que la cuota de YouTube reparte en varios días.
 
 | Servicio | Qué hace | Cada cuánto |
 |---|---|---|
 | `postgres` | Base de datos | Siempre encendido |
 | `kafka` | Tópico `youtube_comments` (retención de 7 días) | Siempre encendido |
-| `batch` (cron) | `chart_loader` | Cada 15 minutos |
+| `batch` (cron) | `warehouse.run`: el orquestador del almacén (bronze → silver → pruebas → gold → pruebas) | Cada 15 minutos; sin nada nuevo no escribe nada |
 | | `video_finder` | Cada hora, a los :05; sin pendientes no gasta cuota |
-| | `comments_processor` y, en cuanto termina, `aggregate_week` | Cada hora, a los :15 |
-| | `lyrics_fetcher` y, en cuanto termina, `lyrics_processor` | Cada hora, a los :25; sin pendientes no hace nada |
+| | `lyrics_fetcher` | Cada hora, a los :25; sin pendientes no hace nada |
 | | `retention` | Cada hora, a los :40 |
-| | `train` (modelo) | Cada hora, a los :50; solo reentrena si cambiaron los datos |
-| | `stats_snapshot` | Revisa cada 10 minutos y toma la foto si la última del día tiene más de 55 minutos; sobrescribe la del día |
+| | `stats_snapshot` | Revisa cada 10 minutos y toma la foto si la última del día tiene más de 55 minutos |
 | `comments_producer` | Comentarios nuevos del top 50 vigente; los demás videos, una vez al día; carga histórica con tope de cuota | Ciclo cada hora |
-| `consumer` | Kafka → `raw/comments/AAAA-MM-DD.log` | Continuo |
+| `consumer` | Kafka → `raw/comments/AAAA-MM-DD.log` (zona de aterrizaje) | Continuo |
 | `dashboard` | Streamlit en http://localhost:8501 (solo lectura) | Siempre encendido |
 
 La cuota de YouTube (10,000 unidades al día, que se reinician a las 02:00 de la Ciudad de México) se reparte así:
@@ -126,37 +123,44 @@ Los de la sección 10 del RFC, más el criterio de negocio que se agregó al res
 |---|---|---|---|---|
 | Cobertura de letras | Canciones con letra encontrada ÷ canciones del chart | ≥ 85 % | 99.2 % (658 de 663) | Sí |
 | Video oficial correcto | Revisión manual de 20 canciones del top 50 al azar (`scripts.review_videos --revisar`) | ≥ 90 % | 90 % (18 de 20) | Sí, justo en la meta |
-| Latencia de comentarios | p95 de `ingested_at − published_at`, comentarios del top 50 publicados el 24 de noviembre | ≤ 2 h | 18.2 h (mediana 6.6 h) | No, por ahora |
+| Latencia de comentarios | p95 de `ingested_at − published_at`, comentarios del top 50 publicados del 26 al 29 de noviembre | ≤ 2 h | 15.6 h (mediana 5.9 h, 1,129 comentarios) | No |
 | Sin duplicados | `count(*)` contra `count(DISTINCT comment_id)` y conciliación de `verify.py` | 0 diferencias | 0 (741,376 filas, 741,376 ids) | Sí |
-| Idempotencia | `chart_loader`, `lyrics_processor`, `aggregate_week` y `train` dos veces seguidas; conteos y md5 de `song_week_reaction` | 0 diferencias | 0; la segunda corrida no cambia nada | Sí |
+| Idempotencia | El orquestador dos veces seguidas (`scripts.check_idempotency`); filas y md5 de las 17 tablas de bronze, silver y gold | 0 diferencias | 0 (29 de noviembre) | Sí |
 | Cuota | Máximo diario de `etl_quota_usage` | < 9,000 en carga histórica; ~1,500 en operación | 8,437 (21 nov, carga histórica); 1,385 (23 nov) | Sí |
-| Carga del chart | Duración en `chart_loader.log` | < 10 s por archivo | 54 archivos en 4.35 s (0.08 s cada uno) | Sí |
+| Carga del chart | Duración de los pasos del chart en `control.etl_run` | < 10 s por archivo | 54 archivos desde cero en 5.8 s (0.11 s cada uno); 2 semanas nuevas en 0.3 s | Sí |
 | Calidad del sentimiento | Coincidencia con 100 comentarios etiquetados a mano (`scripts.label_sentiment`) | ≥ 70 % | 44 % (kappa de Cohen 0.15); 32 comentarios más se saltaron por otro idioma o por no entenderse | No |
-| Velocidad del sentimiento | Comentarios por segundo en `comments_processor.log` (sentimiento y emoción) | 10,000 en < 15 min | 35 a 54 por segundo en corridas grandes: 10,000 en 3 a 5 min | Sí |
-| Modelo predictivo | AUC en las 3 semanas más recientes, contra el baseline «sube si subió la semana pasada» | AUC ≥ 0.60 y mayor que el baseline | 0.62 contra 0.68 del baseline | No: pasa el 0.60, pero no le gana al baseline |
+| Velocidad del sentimiento | Comentarios por segundo analizados (sentimiento y emoción), en el log del paso `silver.fact_comment` | 10,000 en < 15 min | 35 a 54 por segundo en corridas grandes: 10,000 en 3 a 5 min | Sí |
+| Modelo predictivo | AUC en las 3 semanas más recientes, contra el baseline «sube si subió la semana pasada» | AUC ≥ 0.60 y mayor que el baseline | 0.52 contra 0.61 del baseline (prueba: semanas del 5 al 19 de noviembre, con 1,571 ejemplos de entrenamiento) | No |
 | Preguntas respondidas | Vista y página del dashboard por pregunta | 7 de 7 | 7 de 7 | Sí |
 | Retención | Comentarios con más de 30 días de ingeridos en la base o el crudo | 0 | 0 (`retention` corre cada hora) | Sí |
 | Reproducibilidad | De `git clone` al dashboard con datos, en un clon limpio | ≤ 30 min, sin la carga histórica | Se mide en la prueba final desde un clon limpio | Pendiente |
-| Criterio de negocio | De las 6 candidatas que propone el resumen cada semana, cuántas suben la semana siguiente, contra la tasa del top 50 (`v_business_check`) | Mayor que la tasa base | 38.1 % contra 33.2 % (53 semanas); en las últimas 12, 33.3 % contra 34 % | Sí en el total; no en las últimas 12 semanas |
+| Criterio de negocio | De las 6 candidatas que propone el resumen cada semana, cuántas suben la semana siguiente, contra la tasa del top 50 (`v_business_check`) | Mayor que la tasa base | 37.9 % contra 33.2 % (55 semanas) | Sí |
 
 Notas:
 
-- **Latencia.** Hasta el 24 de noviembre, la carga histórica de «SWIM» (BTS) hacía que cada ciclo del poller durara más de 2 horas y que `comments_processor` pasara horas ocupado. Desde que las canciones en inglés quedaron fuera, un ciclo dura unos 20 segundos. A eso se suma que la Mac se duerme: mientras está dormida no se lee nada. Se vuelve a medir con los días siguientes.
-- **Modelo.** Con 1,436 ejemplos de entrenamiento todavía no supera a la regla simple. Lo dejo documentado tal cual: el RFC lo planteó como un extra y el dashboard no depende de él.
+- **Latencia.** Un ciclo del poller ya dura unos 20 segundos y el orquestador corre cada 15 minutos, así que con la Mac encendida un comentario llega a la base en menos de una hora y media. Lo que sube la latencia es que la Mac se duerme: un comentario publicado de noche se lee hasta que la Mac despierta, y esas horas cuentan. El criterio supone un sistema encendido todo el día; para cumplirlo haría falta un servidor, que el RFC deja fuera de alcance.
+- **Modelo.** Con 1,571 ejemplos de entrenamiento no supera a la regla simple, y al agregar las semanas del 19 y del 26 de noviembre su AUC bajó de 0.62 a 0.52. Lo dejo documentado tal cual: el RFC lo planteó como un extra y el dashboard no depende de él.
 - **Videos.** Los 2 errores de la regla: en «La Formula» eligió el «Video Con Letras» del canal secundario del sello (DEL Records TV) en lugar del «Video Oficial» de DEL Records; en «2+2» eligió el audio del remix en el canal Topic del artista, que no es la versión del chart ni tiene comentarios. Los dos ya están corregidos a mano. En la revisión marqué primero «Cansada» como error y la cambié a un canal de letras de fans; al revisar canal y vistas, el visualizer del canal del sello (Rico o muerto music, 3.4 M de vistas) sí era el oficial, así que la regresé y cuenta como acierto. No cambié la regla con estos casos, para no ajustarla a la misma muestra con que se mide; sería fácil agregar «con letras» como marca de video de letras y preferir el título «Video Oficial» entre los canales que coinciden.
 - **Sentimiento.** El modelo es conservador con lo positivo. Cuando dice «positivo» casi siempre acierta (91 %), pero de los 72 comentarios que etiqueté como positivos solo reconoce 29: 33 los deja como neutros y 10 como negativos (de 68 caracteres en promedio, más largos que los demás; ahí caen los elogios con palabras tristes o groseras). En la práctica, `pct_pos` subestima la reacción positiva. Las comparaciones entre canciones siguen siendo útiles si el sesgo es parejo, pero los porcentajes absolutos no se deben leer al pie de la letra. No ajusté el modelo con estas mismas 100 etiquetas, porque se vería mejor de lo que es; con más etiquetas se podría calibrar el umbral de cada clase.
 - **Criterio de negocio.** Las candidatas suben algo más que el promedio en el año completo, pero en las últimas 12 semanas no. Cuadra con la página 2: la reacción del público por sí sola es una señal débil para anticipar subidas.
 
 ## Almacén por capas
 
-| Capa | Dónde | Qué tiene |
+| Capa | Esquema | Qué tiene |
 |---|---|---|
-| Bronce | Volumen `raw` (`data/raw/`) | Cada archivo tal como llegó: CSV del chart, JSON de LRCLIB y de YouTube, comentarios de Kafka |
-| Plata | Esquema `silver` | Modelo dimensional limpio y deduplicado: `dim_*`, `song_uri`, `song_artist`, `fact_chart_week`, `fact_comment`, `fact_video_daily` |
-| Oro | Esquema `gold` | `song_week_reaction`, vistas `v_p1` a `v_p7`, `v_business_check`, `model_run` y `model_prediction` |
-| Control | Esquema `control` | Archivos cargados, cuota, marcas de agua y validación manual |
+| Bronze | `bronze` | Cada registro tal como llegó de la fuente: `chart_record`, `youtube_comment`, `lyrics_response`, `youtube_search`, `youtube_stats` |
+| Silver | `silver` | Modelo dimensional limpio y deduplicado: `dim_*`, `song_uri`, `song_artist`, `fact_chart_week`, `fact_comment`, `fact_video_daily` |
+| Gold | `gold` | `song_week_reaction`, vistas `v_p1` a `v_p7`, `v_business_check`, `model_run` y `model_prediction` |
+| Control | `control` | Registro de corridas (`etl_run`), puntos de control (`etl_checkpoint`), filas rechazadas, archivos cargados, cuota, marcas de agua y validación manual |
 
-El detalle de cada tabla, cómo se detectan los cambios de cada fuente y por qué cada carga es idempotente está en [docs/data_warehouse.md](docs/data_warehouse.md).
+Cada tabla tiene su archivo de transformación en `warehouse/bronze/`, `warehouse/silver/` o `warehouse/gold/` (Python o SQL), con su destino y sus dependencias. El orquestador los corre en ese orden:
+
+```bash
+docker compose exec batch /app/.venv/bin/python -m warehouse.run --plan    # el orden de los 31 pasos y las pruebas
+docker compose exec batch /app/.venv/bin/python -m warehouse.run           # una corrida a mano
+```
+
+Cada corrida lee solo lo nuevo desde su punto de control, corre 10 pruebas que buscan filas malas (si una que «bloquea» falla, gold no se actualiza) y deja cada paso en `control.etl_run` con su hora y sus filas leídas, escritas y rechazadas. El detalle (diccionario de datos, pruebas con su porqué, qué hace el flujo cuando algo falla) está en [docs/data_warehouse.md](docs/data_warehouse.md).
 
 ## Verificación
 
@@ -165,9 +169,9 @@ docker compose ps                                   # los 6 servicios arriba; po
 docker compose logs postgres | grep ERROR           # vacío
 tail logs/*.log                                     # cada trabajo deja una línea de inicio y otra de fin
 docker compose exec batch /app/.venv/bin/python -m scripts.status             # último fin y errores de cada trabajo, según sus logs
-docker compose exec batch /app/.venv/bin/python -m scripts.verify             # 12 revisiones; termina con OK
+docker compose exec batch /app/.venv/bin/python -m scripts.verify             # 13 revisiones; termina con OK
 docker compose exec batch /app/.venv/bin/python -m scripts.check_idempotency  # corre la carga dos veces y compara; termina con OK
-docker compose exec batch /app/.venv/bin/python -m unittest discover -s tests -t .   # 67 pruebas
+docker compose exec batch /app/.venv/bin/python -m unittest discover -s tests -t .   # 76 pruebas
 ```
 
 Si algo falla, [docs/operacion.md](docs/operacion.md) tiene, para cada caso (sin internet, cuota agotada, CSV rechazado, video equivocado, base caída, trabajo interrumpido, diferencias en `verify`), cómo se nota, qué lo causa y qué hacer, más el respaldo y la recuperación de la base.
@@ -218,10 +222,10 @@ ORDER BY f.rank
 LIMIT 10;
 ```
 
-`chart_loader` se puede correr a mano las veces que sea; un archivo que ya se cargó se omite:
+El orquestador se puede correr a mano las veces que sea; lo que ya se cargó se omite:
 
 ```bash
-docker compose exec batch sh -c 'cd /app && /app/.venv/bin/python -m ingestion.chart_loader'
+docker compose exec batch /app/.venv/bin/python -m warehouse.run
 ```
 
 Para empezar de cero, borrando la base y la zona cruda (los CSV de `data/landing/` no se tocan):
@@ -234,12 +238,8 @@ docker compose down -v && docker compose up -d --build
 
 ## Cómo funciona la carga del chart
 
-`ingestion/chart_loader.py`, cada 15 minutos:
-
-1. Calcula el sha256 de cada CSV de `data/landing/charts/` y omite los que ya están en `etl_loaded_file`.
-2. Valida el nombre del archivo (la fecha debe ser jueves), el encabezado y las filas: tipos, rangos, URI de Spotify, y que ni el `rank` ni la `uri` se repitan. Se toleran hasta 5 lugares faltantes (ver «Decisiones que se tomaron al construir»). Un archivo inválido queda registrado como `rejected` con el motivo y no se carga nada de él.
-3. Copia el archivo a la zona cruda (`raw/charts/`, volumen de Docker) con parte del sha256 en el nombre.
-4. En una sola transacción, carga `dim_artist`, `dim_song`, `song_artist` y `fact_chart_week`, y registra el archivo. Si ya había otro archivo de la misma semana, la semana se reemplaza completa y el anterior queda como `replaced`.
+1. **bronze** (`warehouse/bronze/chart_record.py`): calcula el sha256 de cada CSV de `data/landing/charts/`; los que no ha visto los copia a `bronze.chart_record`, un renglón por fila del CSV, como texto, y a `raw/charts/` con parte del sha256 en el nombre.
+2. **silver** (los 5 pasos del chart, por archivo y en una sola transacción): valida el nombre (la fecha debe ser jueves), el encabezado y las filas (tipos, rangos, URI de Spotify, sin `rank` ni `uri` repetidos; se toleran hasta 5 lugares faltantes). Un archivo inválido queda `rejected` en `control.etl_loaded_file` con el motivo y no se carga nada de él. Si es válido, carga `dim_artist`, `dim_song`, `song_artist`, `song_uri` y `fact_chart_week`, y registra el archivo. Si ya había otro archivo de la misma semana, la semana se reemplaza completa y el anterior queda como `replaced`.
 
 Una canción puede llegar con otra URI: Spotify a veces se la cambia y mantiene su continuidad en el chart. Cada URI se guarda en `song_uri` apuntando a su canción (ver «Decisiones que se tomaron al construir»).
 
@@ -253,50 +253,71 @@ Si llegan varios archivos a la vez, se cargan de la semana más vieja a la más 
 ├── pyproject.toml, uv.lock  # dependencias con versiones exactas (PyTorch solo CPU en Linux)
 ├── .env.example             # variables necesarias, con valores de ejemplo
 ├── .streamlit/config.toml   # tema del dashboard y sin estadísticas de uso
-├── db/
-│   ├── 01_control.sql       # esquemas silver, gold y control; etl_loaded_file, etl_quota_usage, video_watermark
-│   ├── 02_star.sql          # silver: dim_date (ya llena), dim_artist, dim_song, song_uri, song_artist y los hechos; gold: song_week_reaction
-│   ├── 03_views.sql         # gold: vistas v_p1 … v_p7 (una por pregunta), v_business_check y sus vistas de apoyo
-│   ├── 04_model.sql         # gold: model_run y model_prediction
+├── db/                      # estructura de la base, un archivo por capa (solo corre con el volumen vacío)
+│   ├── 01_control.sql       # esquemas; etl_run, etl_checkpoint, rejected_row, etl_loaded_file, cuota, marcas de agua
+│   ├── 02_bronze.sql        # bronze: chart_record, youtube_comment, lyrics_response, youtube_search, youtube_stats
+│   ├── 03_silver.sql        # silver: dim_date (ya llena), dim_artist, dim_song, song_uri, song_artist y los hechos
+│   ├── 04_gold.sql          # gold: song_week_reaction, model_run y model_prediction
 │   └── 05_validation.sql    # control: sentiment_label y video_check (validación manual)
+├── warehouse/               # transformación: un archivo por tabla, en el orden de sus dependencias
+│   ├── run.py               # orquestador: bronze → silver → pruebas → gold → pruebas, con registro de corridas
+│   ├── steps.py             # descubre los pasos y los ordena por sus dependencias
+│   ├── registry.py          # control.etl_run, control.etl_checkpoint y control.rejected_row
+│   ├── landing.py           # rutas de la zona de aterrizaje
+│   ├── bronze/              # 5 pasos: chart_record, youtube_comment, lyrics_response, youtube_search, youtube_stats
+│   ├── silver/              # 8 pasos: dim_artist, dim_song, song_uri, song_artist, fact_chart_week (por archivo, en una
+│   │                        #   transacción; ver chart_file.py), dim_song_lyrics, fact_video_daily.sql, fact_comment
+│   ├── gold/                # 18 pasos: song_week_reaction.sql, 15 vistas y una función (.sql), model_run y model_prediction
+│   └── data_tests/          # 10 pruebas que buscan filas malas, con su severidad, qué hace el flujo y por qué
 ├── common/jobs.py           # log con el formato del RFC, conexión a PostgreSQL y candado por trabajo
-├── ingestion/
+├── ingestion/               # trabajos que llaman a las APIs y dejan archivos en la zona de aterrizaje
 │   ├── youtube_client.py    # única puerta a la API de YouTube; lleva la cuenta de la cuota
-│   ├── chart_loader.py      # carpeta de entrada → crudo → dimensiones y fact_chart_week
-│   ├── lyrics_fetcher.py    # LRCLIB → raw/lyrics/<uri>.json y lyrics_status
-│   ├── video_finder.py      # search.list → dim_song.youtube_video_id
-│   ├── stats_snapshot.py    # videos.list → fact_video_daily
+│   ├── lyrics_fetcher.py    # LRCLIB → raw/lyrics/<uri>.json y la versión de consenso en dim_song
+│   ├── video_finder.py      # search.list → raw/search/ y dim_song.youtube_video_id
+│   ├── stats_snapshot.py    # videos.list → raw/stats/AAAA-MM-DD/HHMM.json
 │   ├── comments_producer.py # poller de comentarios → Kafka (sin datos del autor)
 │   ├── consumer.py          # Kafka → raw/comments/AAAA-MM-DD.log
-│   ├── crontab              # horarios de los trabajos batch (hora de México)
-│   └── entrypoint_batch.sh  # arranque del contenedor batch: variables para cron, primeras corridas y cron
-├── transform/
+│   ├── crontab              # horarios (hora de México)
+│   └── entrypoint_batch.sh  # arranque del contenedor batch
+├── transform/               # bibliotecas que usan los pasos
 │   ├── normalize.py         # normalización de títulos, artistas y sellos
 │   ├── song_identity.py     # une las URI de Spotify que son la misma canción
 │   ├── match.py             # elige el video oficial y la versión de consenso de la letra
 │   ├── sentiment.py         # carga los modelos fijados de pysentimiento y analiza por lotes
-│   ├── lyrics_processor.py  # letra → estrofas → sentimiento y emoción en dim_song
-│   ├── comments_processor.py # crudo → fact_comment, con checkpoint por byte
-│   ├── aggregate_week.py    # fact_comment → song_week_reaction
-│   └── retention.py         # borra el texto de comentarios a los 29 días
+│   └── retention.py         # borra el texto de comentarios a los 29 días (zona de aterrizaje, bronze y silver)
 ├── delivery/
 │   ├── dashboard/           # Streamlit: app.py, ui.py (estilo y animaciones), data.py, state.py y screens/
 │   └── model/train.py       # regresión logística, evaluación contra el baseline y predicciones
 ├── scripts/
-│   ├── verify.py            # conciliación entrada ↔ crudo ↔ base, cobertura, cuota, privacidad y capas; termina con OK
-│   ├── check_idempotency.py # corre la carga dos veces y compara filas y md5 de cada tabla
+│   ├── verify.py            # conciliación aterrizaje ↔ bronze ↔ silver, cobertura, cuota, privacidad, capas y última corrida
+│   ├── check_idempotency.py # corre el orquestador dos veces y compara filas y md5 de cada tabla
 │   ├── status.py            # resume los logs: último fin, errores y trabajos atrasados
 │   ├── review_videos.py     # revisión y corrección manual de los videos
 │   └── label_sentiment.py   # etiquetado a mano de 100 comentarios para validar el sentimiento
-├── tests/                   # pruebas de normalización, chart, video, letras, comentarios, modelo y validación
+├── tests/                   # 76 pruebas: normalización, chart, video, letras, comentarios, modelo, validación y orquestador
 ├── data/                    # ignorada por git: landing/ (CSV descargados a mano)
 ├── logs/                    # ignorada por git: un .log por trabajo
-└── docs/                    # RFC, diagrama, data_warehouse.md (capas, diccionario, cambios, idempotencia) y operacion.md (logs, pruebas, fallas)
+└── docs/                    # RFC, diagrama, data_warehouse.md (capas, pruebas, registro, idempotencia) y operacion.md
 ```
+
+## Cambios respecto al RFC
+
+Lo que cambió respecto al RFC (versión 1.1, la de después de los comentarios) y por qué. Los detalles de cada decisión están en la sección siguiente.
+
+| Qué cambió | Por qué |
+|---|---|
+| **Bronze es un esquema de la base** (`bronze`), no solo archivos. Los archivos que dejan las fuentes son la zona de aterrizaje, y de ahí se copian a bronze tal como llegaron. | La Tarea 7 pide cada capa en su esquema. Además, así silver se construye solo desde la base y bronze se puede volver a llenar sin gastar cuota. |
+| **La transformación vive en `warehouse/`, un archivo por tabla, y un orquestador la corre en el orden de sus dependencias.** Reemplaza a los trabajos `chart_loader`, `comments_processor`, `lyrics_processor`, `aggregate_week` y `train` del RFC. | Cada tabla tiene su lógica en un solo lugar, versionada, y el orden sale de las dependencias declaradas, no de horarios de cron. |
+| **Los 5 pasos del chart corren juntos, por archivo, en una transacción.** | La identidad de una canción (a qué `song_key` pertenece una URI) se decide entre ellos; separarlos en transacciones distintas podría dejar un chart a medias. |
+| **10 pruebas de datos** en `warehouse/data_tests/`: 7 bloquean gold si fallan y 3 solo avisan. | Antes la calidad se revisaba al cargar y con `verify.py`; ahora el flujo mismo decide qué hacer cuando encuentra filas malas. |
+| **Registro de corridas en `control.etl_run`** (además de los `.log`), con hora y filas leídas, escritas y rechazadas de cada paso, y **puntos de control en `control.etl_checkpoint`**. | La Tarea 7 lo pide, y así se ve en el dashboard sin abrir archivos. |
+| **El orquestador corre cada 15 minutos**; los trabajos de ingesta, cada hora o cada 10 minutos. | El RFC tenía cada trabajo a una hora fija del día; la Mac se duerme y se perdían días. |
+| **Las canciones con letra en inglés quedan fuera del análisis de comentarios.** | El 73 % de los comentarios eran de un solo video global (BTS), en otros idiomas. |
+| **Criterio de éxito de negocio** y validación manual en la base. | Lo pidió la revisión del RFC. |
 
 ## Decisiones que se tomaron al construir
 
-Estos detalles no cambian el diseño del RFC; lo completan. Los voy a pasar al RFC en la versión del 24 de noviembre.
+Estos detalles completan el diseño del RFC. Los que se tomaron antes de la Tarea 7 mencionan los trabajos de entonces (`chart_loader`, `comments_processor`, `lyrics_processor`, `aggregate_week`, `train`); hoy esa misma lógica está en los pasos de `warehouse/` (ver «Cambios respecto al RFC»).
 
 - **Los trabajos de YouTube corren cada hora, no una vez al día.** El sistema corre en mi Mac, que se duerme. Un trabajo programado a las 23:50 perdería el día completo si a esa hora estaba dormida. En cambio, sin nada pendiente, una corrida cada hora no gasta cuota:
     - `video_finder`, a los :05;

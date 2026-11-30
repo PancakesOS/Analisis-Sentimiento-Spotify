@@ -4,7 +4,7 @@
 
 **Autor:** Francisco Ortega (proyecto individual)
 
-**Versión:** 1.2, 24 de noviembre de 2026 · **Estado:** revisado; los comentarios de la revisión están respondidos e incorporados (ver «Historial de cambios», al final de la sección 1)
+**Versión:** 1.3, 29 de noviembre de 2026 · **Estado:** revisado; los comentarios de la revisión están respondidos e incorporados (ver «Historial de cambios», al final de la sección 1)
 
 ---
 
@@ -50,6 +50,7 @@
   - se agregan limitaciones (comentarios repetidos de una misma persona, sentimiento contra emoción, letras en dos idiomas, público global) y se aclara cómo comparar resultados entre instalaciones (sección 9);
   - se agrega un criterio de éxito de negocio y qué pasa si un criterio no se cumple (sección 10);
   - el plan se ajusta a la fecha de entrega, el lunes 7 de diciembre (sección 9).
+- **Versión 1.3 (29 de noviembre de 2026), para la Tarea 7:** bronze pasa a ser un esquema de la base, además de la zona de aterrizaje; la transformación se organiza en `warehouse/`, un archivo por tabla, que un orquestador corre en el orden de sus dependencias; se agregan 10 pruebas de datos que buscan filas malas (7 bloquean gold, 3 avisan), un registro de corridas (`control.etl_run`) y una tabla de puntos de control (`control.etl_checkpoint`). Ver las secciones 7 c, 7 d y 7 e, [data_warehouse.md](data_warehouse.md) y la sección «Cambios respecto al RFC» del README.
 - **Versión 1.2 (24 de noviembre de 2026):** se agrega el manual de operación ([operacion.md](operacion.md)): logs, pruebas, qué hacer con cada falla, y respaldo y recuperación. Además, el almacén se organiza explícitamente en capas: bronce (la zona cruda), plata (esquema `silver`, el modelo dimensional) y oro (esquema `gold`, agregados, vistas y modelo), más un esquema `control`. Se documentan la detección de cambios y la carga idempotente, con una prueba que corre la carga dos veces (sección 7 c y [data_warehouse.md](data_warehouse.md)).
 
 ---
@@ -291,10 +292,10 @@ Aquí las columnas de canciones y % de streams son reales (semana del 12 de novi
 
 | Capa | Dónde | Qué tiene |
 |---|---|---|
-| Bronce | Zona cruda (volumen `raw`) | Cada archivo tal como llegó, sin modificar: CSV del chart, JSON de LRCLIB y de YouTube, y los comentarios que entrega Kafka |
+| Bronze | Esquema `bronze` | Cada registro tal como llegó, sin modificar: los renglones del CSV del chart, las respuestas de LRCLIB y de YouTube (jsonb) y los mensajes de Kafka. Se llena desde la zona de aterrizaje (los archivos que dejan las fuentes) |
 | Plata | Esquema `silver` | El modelo dimensional a grano atómico: dimensiones, puente y hechos, validados, normalizados, deduplicados y con el sentimiento calculado |
 | Oro | Esquema `gold` | `song_week_reaction`, las vistas de las preguntas (`v_p1` a `v_p7`), `v_business_check` y los resultados del modelo. El dashboard solo lee de aquí. |
-| Control | Esquema `control` | Archivos cargados, cuota, marcas de agua y validación manual |
+| Control | Esquema `control` | Registro de corridas, puntos de control, filas rechazadas, archivos cargados, cuota, marcas de agua y validación manual |
 
 **Hechos**
 
@@ -350,6 +351,20 @@ Columnas descriptivas de `fact_comment`: `song_key`, `video_id`, `date_key`, `pu
 ### d) Cada etapa del flujo
 
 Todas las etapas están escritas en Python 3.13, con `uv` para las dependencias, y corren en contenedores. La base es PostgreSQL 18.
+
+**Desde la versión 1.3** las etapas de transformación son pasos de un orquestador (`warehouse/run.py`, cada 15 minutos): un archivo por tabla destino, en `warehouse/bronze/`, `warehouse/silver/` y `warehouse/gold/`, que corren en el orden de sus dependencias, con pruebas de datos entre silver y gold y un registro de cada paso en `control.etl_run`. La lógica de la tabla siguiente se conserva; cambia dónde vive:
+
+| Etapa de la tabla | Hoy |
+|---|---|
+| `chart_loader` | `bronze/chart_record.py` (copia el CSV a bronze) y los 5 pasos del chart en silver (`dim_artist`, `dim_song`, `song_uri`, `song_artist`, `fact_chart_week`), por archivo en una transacción |
+| `comments_processor` | `bronze/youtube_comment.py` (el crudo a bronze) y `silver/fact_comment.py` |
+| `lyrics_processor` | `bronze/lyrics_response.py` y `silver/dim_song_lyrics.py` |
+| `stats_snapshot` (la carga) | `bronze/youtube_stats.py` y `silver/fact_video_daily.sql`; `stats_snapshot` solo deja el archivo |
+| `aggregate_week` | `gold/song_week_reaction.sql` |
+| Vistas `v_p1` a `v_p7` | Un archivo por vista en `gold/` |
+| Modelo | `gold/model_run.py` y `gold/model_prediction.py` |
+
+El detalle de cada paso, su punto de control, las pruebas y qué hace el flujo cuando algo falla está en [data_warehouse.md](data_warehouse.md).
 
 | Etapa | Qué hace | Herramienta | Cada cuánto | Si falla a la mitad | Si se corre dos veces |
 |---|---|---|---|---|---|
@@ -413,55 +428,56 @@ cada hora:
 
 ```text
 Analisis-Sentimiento-Spotify/
-├── docker-compose.yml         # postgres, kafka, batch (cron), comments_producer, consumer, dashboard
-├── Dockerfile                 # Python 3.13 con uv, cron y los modelos de sentimiento ya descargados
-├── pyproject.toml, uv.lock    # dependencias con versiones exactas (PyTorch solo CPU en Linux)
-├── .env.example               # variables necesarias (POSTGRES_*, YOUTUBE_API_KEY) con valores de ejemplo
-├── .streamlit/config.toml     # tema del dashboard
-├── db/
-│   ├── 01_control.sql         # esquemas silver, gold y control; etl_loaded_file, etl_quota_usage, video_watermark
-│   ├── 02_star.sql            # silver: dim_date, dim_artist, dim_song, song_uri, song_artist y los hechos
-│   ├── 03_views.sql           # gold: vistas v_p1 … v_p7, v_business_check y sus vistas de apoyo
-│   ├── 04_model.sql           # gold: model_run y model_prediction
-│   └── 05_validation.sql      # control: sentiment_label y video_check (validación manual)
-├── common/jobs.py             # formato del log, conexión a PostgreSQL y candado por trabajo
-├── ingestion/
-│   ├── youtube_client.py      # única puerta a la API de YouTube; lleva la cuenta de la cuota
-│   ├── chart_loader.py        # carpeta de entrada → crudo → fact_chart_week y dimensiones
-│   ├── lyrics_fetcher.py      # LRCLIB → raw/lyrics/<uri>.json
-│   ├── video_finder.py        # search.list → dim_song.youtube_video_id
-│   ├── comments_producer.py   # poller de comentarios → Kafka
-│   ├── consumer.py            # Kafka → raw/comments/AAAA-MM-DD.log (de la Tarea 4)
-│   ├── stats_snapshot.py      # videos.list → fact_video_daily
-│   ├── crontab                # horarios de los trabajos batch
-│   └── entrypoint_batch.sh    # arranque del contenedor batch
-├── transform/
-│   ├── normalize.py           # normalización de títulos, artistas y sellos
-│   ├── song_identity.py       # une las URI de Spotify que son la misma canción
-│   ├── match.py               # elige el video oficial y la versión de consenso de la letra
-│   ├── sentiment.py           # carga los modelos fijados y analiza textos por lotes
-│   ├── comments_processor.py  # crudo → fact_comment, con checkpoint
-│   ├── lyrics_processor.py    # letras → sentimiento por estrofa en dim_song
-│   ├── aggregate_week.py      # fact_comment → song_week_reaction
-│   └── retention.py           # borra comentarios y crudos a los 29 días
+├── docker-compose.yml       # postgres, kafka, batch (cron), comments_producer, consumer y dashboard
+├── Dockerfile               # Python 3.13 con uv, cron, zona horaria de México y los modelos de sentimiento
+├── pyproject.toml, uv.lock  # dependencias con versiones exactas (PyTorch solo CPU en Linux)
+├── .env.example             # variables necesarias, con valores de ejemplo
+├── .streamlit/config.toml   # tema del dashboard y sin estadísticas de uso
+├── db/                      # estructura de la base, un archivo por capa (solo corre con el volumen vacío)
+│   ├── 01_control.sql       # esquemas; etl_run, etl_checkpoint, rejected_row, etl_loaded_file, cuota, marcas de agua
+│   ├── 02_bronze.sql        # bronze: chart_record, youtube_comment, lyrics_response, youtube_search, youtube_stats
+│   ├── 03_silver.sql        # silver: dim_date (ya llena), dim_artist, dim_song, song_uri, song_artist y los hechos
+│   ├── 04_gold.sql          # gold: song_week_reaction, model_run y model_prediction
+│   └── 05_validation.sql    # control: sentiment_label y video_check (validación manual)
+├── warehouse/               # transformación: un archivo por tabla, en el orden de sus dependencias
+│   ├── run.py               # orquestador: bronze → silver → pruebas → gold → pruebas, con registro de corridas
+│   ├── steps.py             # descubre los pasos y los ordena por sus dependencias
+│   ├── registry.py          # control.etl_run, control.etl_checkpoint y control.rejected_row
+│   ├── landing.py           # rutas de la zona de aterrizaje
+│   ├── bronze/              # 5 pasos: chart_record, youtube_comment, lyrics_response, youtube_search, youtube_stats
+│   ├── silver/              # 8 pasos: dim_artist, dim_song, song_uri, song_artist, fact_chart_week (por archivo, en una
+│   │                        #   transacción; ver chart_file.py), dim_song_lyrics, fact_video_daily.sql, fact_comment
+│   ├── gold/                # 18 pasos: song_week_reaction.sql, 15 vistas y una función (.sql), model_run y model_prediction
+│   └── data_tests/          # 10 pruebas que buscan filas malas, con su severidad, qué hace el flujo y por qué
+├── common/jobs.py           # log con el formato del RFC, conexión a PostgreSQL y candado por trabajo
+├── ingestion/               # trabajos que llaman a las APIs y dejan archivos en la zona de aterrizaje
+│   ├── youtube_client.py    # única puerta a la API de YouTube; lleva la cuenta de la cuota
+│   ├── lyrics_fetcher.py    # LRCLIB → raw/lyrics/<uri>.json y la versión de consenso en dim_song
+│   ├── video_finder.py      # search.list → raw/search/ y dim_song.youtube_video_id
+│   ├── stats_snapshot.py    # videos.list → raw/stats/AAAA-MM-DD/HHMM.json
+│   ├── comments_producer.py # poller de comentarios → Kafka (sin datos del autor)
+│   ├── consumer.py          # Kafka → raw/comments/AAAA-MM-DD.log
+│   ├── crontab              # horarios (hora de México)
+│   └── entrypoint_batch.sh  # arranque del contenedor batch
+├── transform/               # bibliotecas que usan los pasos
+│   ├── normalize.py         # normalización de títulos, artistas y sellos
+│   ├── song_identity.py     # une las URI de Spotify que son la misma canción
+│   ├── match.py             # elige el video oficial y la versión de consenso de la letra
+│   ├── sentiment.py         # carga los modelos fijados de pysentimiento y analiza por lotes
+│   └── retention.py         # borra el texto de comentarios a los 29 días (zona de aterrizaje, bronze y silver)
 ├── delivery/
-│   ├── dashboard/             # Streamlit: app.py, ui.py, data.py, state.py y una página por archivo
-│   └── model/train.py         # regresión logística, evaluación y predicciones
+│   ├── dashboard/           # Streamlit: app.py, ui.py (estilo y animaciones), data.py, state.py y screens/
+│   └── model/train.py       # regresión logística, evaluación contra el baseline y predicciones
 ├── scripts/
-│   ├── verify.py              # conciliación crudo ↔ base, cobertura, cuota, privacidad y capas
-│   ├── check_idempotency.py   # corre la carga dos veces y compara cada tabla
-│   ├── status.py              # resume los logs: último fin, errores y trabajos atrasados
-│   ├── review_videos.py       # revisión manual de los videos
-│   └── label_sentiment.py     # etiquetado manual de comentarios
-├── tests/                     # pruebas con casos reales (Suzuki, BbY WOW, Tyler, The Creator)
-├── data/                      # ignorada por git: landing/ (CSV descargados a mano)
-├── logs/                      # ignorada por git: un .log por trabajo
-├── docs/
-│   ├── rfc.md                 # este documento
-│   ├── data_warehouse.md      # capas, diccionario de datos, detección de cambios e idempotencia
-│   ├── operacion.md           # logs, pruebas, qué hacer cuando algo falla, respaldo
-│   └── diagrama_flujo.png     # diagrama del flujo
-└── README.md                  # cómo correrlo desde cero, verificación, criterios y decisiones
+│   ├── verify.py            # conciliación aterrizaje ↔ bronze ↔ silver, cobertura, cuota, privacidad, capas y última corrida
+│   ├── check_idempotency.py # corre el orquestador dos veces y compara filas y md5 de cada tabla
+│   ├── status.py            # resume los logs: último fin, errores y trabajos atrasados
+│   ├── review_videos.py     # revisión y corrección manual de los videos
+│   └── label_sentiment.py   # etiquetado a mano de 100 comentarios para validar el sentimiento
+├── tests/                   # 76 pruebas: normalización, chart, video, letras, comentarios, modelo, validación y orquestador
+├── data/                    # ignorada por git: landing/ (CSV descargados a mano)
+├── logs/                    # ignorada por git: un .log por trabajo
+└── docs/                    # RFC, diagrama, data_warehouse.md (capas, pruebas, registro, idempotencia) y operacion.md
 ```
 
 ### f) Observabilidad

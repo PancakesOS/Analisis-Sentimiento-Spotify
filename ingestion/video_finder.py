@@ -18,6 +18,7 @@ Corre cada hora con cron; si no hay canciones pendientes, no gasta cuota.
 """
 
 import json
+from datetime import datetime, timezone
 import os
 import sys
 import time
@@ -26,6 +27,7 @@ from collections import Counter
 import psycopg
 
 from common.jobs import RAW_DIR, pg_params, setup_logging, single_run
+from warehouse.registry import record_job
 from ingestion.youtube_client import (COSTS, DAILY_QUOTA, ApiKeyError, QuotaExceeded, YouTubeClient,
                                       YouTubeError)
 from transform.match import choose_video
@@ -105,7 +107,7 @@ def save_raw(spotify_uri: str, response: dict) -> None:
 
 
 def run(log, pg: dict, max_songs: int | None) -> int:
-    started = time.monotonic()
+    started, started_utc = time.monotonic(), datetime.now(timezone.utc)
     stats = Counter()
     pending = []
     yt = None
@@ -179,6 +181,11 @@ def run(log, pg: dict, max_songs: int | None) -> int:
                  time.monotonic() - started, len(pending), stats["buscadas"], stats["auto"],
                  stats["review"], stats["sin_resultados"], stats["reelegidas"], units,
                  day if day is not None else "-", DAILY_QUOTA, stats["errores"])
+        if pending or stats["errores"]:
+            record_job(pg, "ingesta.video_finder", "ingesta", started_utc,
+                       "error" if stats["errores"] else "ok", read=len(pending),
+                       written=stats["auto"] + stats["review"],
+                       rejected=stats["sin_resultados"], detail={"unidades": units})
     return stats["errores"]
 
 

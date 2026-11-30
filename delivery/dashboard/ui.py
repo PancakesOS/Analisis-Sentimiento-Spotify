@@ -71,15 +71,25 @@ CSS = """
 html, body, .stApp, .stMarkdown, [data-testid="stSidebarNav"] a span:not([data-testid="stIconMaterial"]) {
   font-family: %(font)s;
 }
-.stApp {
+.stApp { background: var(--bg); }
+/* Fondo: dos brillos que se mueven muy lento (capa fija, solo transform: no repinta la página). */
+.stApp::before {
+  content: ""; position: fixed; inset: -20%%; z-index: 0; pointer-events: none;
   background:
-    radial-gradient(1200px 600px at 85%% -10%%, rgba(144,133,233,0.10), transparent 60%%),
-    radial-gradient(900px 500px at -10%% 10%%, rgba(57,135,229,0.10), transparent 60%%),
-    var(--bg);
+    radial-gradient(40%% 30%% at 80%% 10%%, rgba(144,133,233,0.12), transparent 70%%),
+    radial-gradient(35%% 28%% at 10%% 20%%, rgba(57,135,229,0.11), transparent 70%%);
+  animation: drift 38s ease-in-out infinite alternate;
 }
+@keyframes drift { from { transform: translate3d(0, 0, 0) scale(1); }
+                   to   { transform: translate3d(-4%%, 3%%, 0) scale(1.06); } }
+[data-testid="stAppViewContainer"] > * { position: relative; z-index: 1; }
 [data-testid="stHeader"] { background: transparent; }
 [data-testid="stMainBlockContainer"] { padding-top: 2.2rem; max-width: 1280px; }
 [data-testid="stSidebar"] { background: rgba(22,24,30,0.85); border-right: 1px solid var(--border); }
+/* Menú lateral: el enlace se desliza un poco al pasar el cursor; el activo lleva una barra de acento. */
+[data-testid="stSidebarNav"] a { transition: transform 0.2s var(--ease-out), background-color 0.2s; }
+[data-testid="stSidebarNav"] a:hover { transform: translateX(3px); }
+[data-testid="stSidebarNav"] a[aria-current="page"] { box-shadow: inset 3px 0 0 var(--accent); }
 h1, h2, h3 { letter-spacing: -0.02em; }
 
 /* Entrada de cada bloque: desvanecido corto hacia arriba, escalonado. */
@@ -127,14 +137,22 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 /* Cifras grandes. */
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; margin: 0.3rem 0 0.6rem; }
 .kpi {
+  position: relative; overflow: hidden;
   background: linear-gradient(180deg, var(--surface-2), var(--surface));
   border: 1px solid var(--border); border-radius: 16px; padding: 16px 18px;
-  transition: transform 0.25s var(--ease-out), border-color 0.25s;
+  transition: transform 0.25s var(--ease-out), border-color 0.25s, box-shadow 0.25s;
   animation: fade-up 0.6s var(--ease-out) both;
+}
+/* Línea de acento arriba de cada cifra: se llena de izquierda a derecha al aparecer. */
+.kpi::before {
+  content: ""; position: absolute; left: 0; top: 0; height: 2px; width: 100%%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2), transparent);
+  transform-origin: left; animation: grow 1.1s 0.25s var(--ease-out) both; opacity: 0.85;
 }
 .kpi:nth-child(2) { animation-delay: 0.06s; } .kpi:nth-child(3) { animation-delay: 0.12s; }
 .kpi:nth-child(4) { animation-delay: 0.18s; }
-.kpi:hover { transform: translateY(-2px); border-color: rgba(255,255,255,0.16); }
+.kpi:hover { transform: translateY(-2px); border-color: rgba(255,255,255,0.16);
+  box-shadow: 0 10px 28px rgba(0,0,0,0.30); }
 .kpi .label { font-size: 0.8rem; color: var(--text-2); font-weight: 500; }
 .kpi .value { font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; margin-top: 4px;
   font-variant-numeric: tabular-nums; color: var(--text); }
@@ -156,6 +174,14 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 }
 .card:hover { transform: translateY(-3px); border-color: rgba(255,255,255,0.18);
   box-shadow: 0 12px 30px rgba(0,0,0,0.35); }
+/* Destello que cruza la tarjeta al pasar el cursor. */
+.card::after {
+  content: ""; position: absolute; top: 0; bottom: 0; left: -60%%; width: 50%%; pointer-events: none;
+  background: linear-gradient(100deg, transparent, rgba(255,255,255,0.07), transparent);
+  transform: skewX(-12deg); opacity: 0;
+}
+.card:hover::after { animation: shine 0.9s var(--ease-out); }
+@keyframes shine { 0%% { left: -60%%; opacity: 1; } 100%% { left: 120%%; opacity: 1; } }
 .card .rank { font-size: 0.75rem; font-weight: 700; color: var(--muted); letter-spacing: 0.06em; }
 .card .title { font-size: 1.05rem; font-weight: 700; margin-top: 6px; line-height: 1.25; color: var(--text); }
 .card .artist { font-size: 0.86rem; color: var(--text-2); margin-top: 2px; }
@@ -184,11 +210,37 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 .meter span { display: block; height: 100%%; border-radius: 999px; transform-origin: left;
   background: linear-gradient(90deg, var(--accent), var(--accent-2)); animation: grow 1s var(--ease-out) both; }
 
+/* Lista corta con valor a la derecha (las que más aguantan, por grupo). */
+.toplist { background: linear-gradient(180deg, var(--surface-2), var(--surface));
+  border: 1px solid var(--border); border-radius: 16px; padding: 14px 16px 8px;
+  animation: fade-up 0.6s var(--ease-out) both; }
+.toplist h4 { margin: 0 0 8px; font-size: 0.95rem; font-weight: 700; color: var(--text);
+  display: flex; align-items: center; gap: 8px; }
+.toplist h4 i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.toplist ol { list-style: none; margin: 0; padding: 0; counter-reset: item; }
+.toplist li { display: grid; grid-template-columns: 1.4rem 1fr auto; align-items: center; gap: 8px;
+  padding: 8px 0; border-top: 1px solid var(--border); counter-increment: item;
+  animation: fade-up 0.5s var(--ease-out) both; }
+.toplist li:first-child { border-top: none; }
+.toplist li::before { content: counter(item); color: var(--muted); font-size: 0.8rem;
+  font-variant-numeric: tabular-nums; }
+.toplist li:nth-child(2) { animation-delay: 0.06s; } .toplist li:nth-child(3) { animation-delay: 0.12s; }
+.toplist li:nth-child(4) { animation-delay: 0.18s; } .toplist li:nth-child(5) { animation-delay: 0.24s; }
+.toplist .name { font-size: 0.88rem; font-weight: 600; color: var(--text); line-height: 1.2;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toplist .sub { display: block; font-size: 0.76rem; font-weight: 400; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.toplist .val { font-size: 0.82rem; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums;
+  background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 999px;
+  padding: 2px 9px; }
+
 /* Notas y secciones. */
 .section { margin: 1.6rem 0 0.4rem; }
 .section h3 { font-size: 1.15rem; font-weight: 700; margin: 0; color: var(--text); }
 .section p { color: var(--text-2); font-size: 0.9rem; margin: 0.25rem 0 0; }
+@keyframes slide-in { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
 .callout {
+  animation: slide-in 0.6s 0.15s var(--ease-out) both;
   border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 12px;
   background: rgba(57,135,229,0.07); padding: 12px 16px; color: var(--text-2); font-size: 0.9rem;
   line-height: 1.5;
@@ -208,7 +260,19 @@ h1, h2, h3 { letter-spacing: -0.02em; }
 /* Gráficas y tablas: contenedor con borde suave. */
 [data-testid="stVegaLiteChart"], [data-testid="stArrowVegaLiteChart"] {
   background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 12px 8px 4px;
+  transition: border-color 0.25s, box-shadow 0.25s;
 }
+[data-testid="stVegaLiteChart"]:hover, [data-testid="stArrowVegaLiteChart"]:hover {
+  border-color: rgba(255,255,255,0.14); box-shadow: 0 10px 30px rgba(0,0,0,0.25);
+}
+/* La gráfica «se dibuja» de izquierda a derecha al aparecer. */
+@keyframes draw { from { clip-path: inset(0 100%% 0 0); } to { clip-path: inset(0 0 0 0); } }
+[data-testid="stVegaLiteChart"] canvas, [data-testid="stVegaLiteChart"] svg.marks,
+[data-testid="stArrowVegaLiteChart"] canvas, [data-testid="stArrowVegaLiteChart"] svg.marks {
+  animation: draw 1.1s 0.15s var(--ease-out) both;
+}
+[data-testid="stExpander"] details { transition: border-color 0.2s; }
+[data-testid="stExpander"] details:hover { border-color: rgba(255,255,255,0.18); }
 [data-testid="stDataFrame"] { border-radius: 12px; overflow: hidden; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -422,6 +486,14 @@ def chart(spec, height: int | None = None) -> None:
     if height:
         spec = spec.properties(height=height)
     st.altair_chart(spec, theme=None, width="stretch")
+
+
+def toplist(title: str, color: str, rows: list[tuple[str, str, str]]) -> str:
+    """Lista corta numerada: (nombre, subtítulo, valor) por renglón."""
+    items = "".join(f'<li><span class="name">{esc(n)}<span class="sub">{esc(s)}</span></span>'
+                    f'<span class="val">{esc(v)}</span></li>' for n, s, v in rows)
+    return (f'<div class="toplist"><h4><i style="background:{color}"></i>{esc(title)}</h4>'
+            f'<ol>{items}</ol></div>')
 
 
 def song_card(*, rank, title, artist, chips: list[str] | None = None, stats: list[str] | None = None,

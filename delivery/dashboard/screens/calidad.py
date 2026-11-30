@@ -101,6 +101,69 @@ st.dataframe(fresh[["fuente", "ultimo", "hace", "detalle"]], hide_index=True, wi
                                                                       format="D MMM YYYY, HH:mm"),
                             "hace": "Antigüedad", "detalle": "Detalle"})
 
+ui.section("Registro de corridas", "Cada paso de la última corrida del orquestador (bronze → "
+           "silver → pruebas → gold), con su hora y sus filas leídas, escritas y rechazadas. Sale "
+           "de control.etl_run.")
+last_run = data.query("""
+    SELECT run_id, min(started_at) AS started_at, max(finished_at) AS finished_at,
+           count(*) FILTER (WHERE status = 'error') AS errors,
+           count(*) FILTER (WHERE status = 'fallo' AND detail ->> 'severidad' = 'bloquea') AS blocking,
+           count(*) FILTER (WHERE status = 'fallo' AND detail ->> 'severidad' = 'avisa') AS warnings,
+           count(*) FILTER (WHERE status = 'omitido') AS skipped
+    FROM control.etl_run
+    WHERE layer IN ('bronze', 'silver', 'gold', 'pruebas')
+    GROUP BY run_id ORDER BY run_id DESC LIMIT 1
+""")
+if last_run.empty:
+    ui.empty("El orquestador todavía no corre", "Corre cada 15 minutos con cron.")
+else:
+    lr = last_run.iloc[0]
+    steps = data.query("""
+        SELECT step, layer, status, started_at, rows_read, rows_written, rows_rejected,
+               detail ->> 'severidad' AS severity
+        FROM control.etl_run WHERE run_id = %s ORDER BY started_at, step
+    """, (int(lr["run_id"]),))
+    started = pd.to_datetime(lr["started_at"], utc=True).tz_convert(MEXICO)
+    duration = (pd.to_datetime(lr["finished_at"], utc=True)
+                - pd.to_datetime(lr["started_at"], utc=True)).total_seconds()
+    tests = steps[steps["layer"] == "pruebas"]
+    ui.kpi_row([
+        ui.kpi("Última corrida", int(lr["run_id"]), prefix="#",
+               note=f"{started:%d/%m %H:%M} · {duration:.0f} s"),
+        ui.kpi("Pasos", int((steps["layer"] != "pruebas").sum()),
+               note=f"{int(lr['errors'])} con error · {int(lr['skipped'])} omitidos"),
+        ui.kpi("Pruebas de datos que pasan", int((tests["status"] == "ok").sum()),
+               suffix=f" de {len(tests)}",
+               note=f"{int(lr['blocking'])} bloquean · {int(lr['warnings'])} avisan"),
+        ui.kpi("Filas escritas", int(steps["rows_written"].sum()),
+               note=f"{int(steps.loc[steps['layer'] != 'pruebas', 'rows_rejected'].sum()):,} "
+                    "rechazadas"),
+    ])
+    names = {"ok": "ok", "sin_cambios": "sin cambios", "omitido": "omitido", "error": "error",
+             "fallo": "falló", "corriendo": "corriendo"}
+    steps["status"] = steps["status"].map(lambda s: names.get(s, s))
+    steps["started_at"] = pd.to_datetime(steps["started_at"], utc=True).dt.tz_convert(MEXICO)
+    pipeline = steps[steps["layer"] != "pruebas"]
+    st.dataframe(pipeline[["step", "layer", "status", "started_at", "rows_read", "rows_written",
+                           "rows_rejected"]], hide_index=True, width="stretch", height=360,
+                 column_config={
+                     "step": st.column_config.TextColumn("Paso", width="medium"),
+                     "layer": "Capa", "status": "Estado",
+                     "started_at": st.column_config.DatetimeColumn("Inicio", format="HH:mm:ss"),
+                     "rows_read": st.column_config.NumberColumn("Leídas", format="localized"),
+                     "rows_written": st.column_config.NumberColumn("Escritas", format="localized"),
+                     "rows_rejected": st.column_config.NumberColumn("Rechazadas",
+                                                                    format="localized")})
+    st.caption("Pruebas de datos: cada una busca filas malas. Si una que «bloquea» encuentra "
+               "alguna, gold no se actualiza en esa corrida y el dashboard sigue con la última "
+               "versión buena; las que «avisan» solo quedan anotadas.")
+    tests = tests.assign(prueba=tests["step"].str.replace("prueba.", "", regex=False))
+    st.dataframe(tests[["prueba", "severity", "status", "rows_rejected"]], hide_index=True,
+                 width="stretch",
+                 column_config={"prueba": "Prueba", "severity": "Severidad", "status": "Resultado",
+                                "rows_rejected": st.column_config.NumberColumn("Filas malas",
+                                                                               format="localized")})
+
 left, right = st.columns(2, gap="large")
 with left:
     ui.section("Cuota de YouTube por día", "Unidades gastadas por día (del Pacífico, que es como "
@@ -143,7 +206,7 @@ with right:
         GROUP BY d.date ORDER BY d.date
     """)
     if per_day.empty:
-        ui.empty("Sin comentarios analizados todavía", "comments_processor corre cada hora.")
+        ui.empty("Sin comentarios analizados todavía", "El orquestador los analiza cada 15 minutos.")
     else:
         hover = alt.selection_point(fields=["day"], nearest=True, on="pointerover", empty=False)
         base = alt.Chart(per_day).encode(x=alt.X("day:T", title=None,
@@ -202,7 +265,8 @@ if n_labels:
         text=alt.Text("n:Q", format="d"))
     st.caption("Matriz de confusión: cada fila suma los comentarios que la persona etiquetó con "
                "esa clase; la diagonal son las coincidencias.")
-    ui.chart(cells + text, height=240)
+    ui.chart((cells + text).properties(padding={"left": 4, "right": 20, "top": 4, "bottom": 4}),
+             height=240)
 if n_labels < 100 or n_videos < 20:
     ui.callout("<b>Cómo completar la validación.</b> Etiquetar comentarios (a ciegas: no se "
                "muestra lo que dijo el modelo, y el texto no se guarda): "

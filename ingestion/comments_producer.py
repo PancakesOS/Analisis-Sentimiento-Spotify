@@ -40,6 +40,7 @@ import psycopg
 from confluent_kafka import Producer
 
 from common.jobs import pg_params, setup_logging
+from warehouse.registry import record_job
 from ingestion.youtube_client import (DAILY_QUOTA, ApiKeyError, CommentsDisabled, InvalidPageToken,
                                       NetworkError, QuotaExceeded, VideoNotFound, YouTubeClient,
                                       YouTubeError)
@@ -237,7 +238,7 @@ def backfill_since(conn: psycopg.Connection) -> datetime:
 
 
 def run_cycle(log, pg: dict, sink: KafkaSink) -> None:
-    started = time.monotonic()
+    started, started_utc = time.monotonic(), datetime.now(timezone.utc)
     stats = Counter()
     yt = None
     due = []
@@ -315,6 +316,11 @@ def run_cycle(log, pg: dict, sink: KafkaSink) -> None:
                  stats["cargas_historicas_terminadas"], stats["cargas_historicas_pendientes"],
                  stats["desactivados"], units, day if day is not None else "-", DAILY_QUOTA,
                  stats["errores"])
+        record_job(pg, "ingesta.comments_producer", "ingesta", started_utc,
+                   "error" if stats["errores"] else "ok", read=stats["paginas"],
+                   written=stats["comentarios_nuevos"] + stats["comentarios_historicos"],
+                   detail={"videos": stats["videos"], "unidades": units,
+                           "errores": stats["errores"]})
 
 
 def main() -> None:

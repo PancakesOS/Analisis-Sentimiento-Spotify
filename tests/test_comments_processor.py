@@ -5,7 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from transform.comments_processor import InvalidLine, new_lines, parse_comment
+from warehouse.landing import new_lines
+from warehouse.silver.fact_comment import InvalidLine, parse_comment
 
 VALID = {"comment_id": "Ugx1", "video_id": "wROPn_SFE5s", "text_original": "  Qué rolón  ",
          "like_count": 3, "reply_count": 0, "published_at": "2026-11-13T05:30:00Z",

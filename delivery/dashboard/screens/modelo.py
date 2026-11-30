@@ -98,12 +98,13 @@ with right:
         ui.empty("Sin predicciones", "Ninguna canción de la semana más reciente tiene 5 comentarios "
                  "o más todavía.")
     else:
+        # Canción y artista en una sola columna: en media pantalla no caben cuatro columnas.
+        preds["song"] = preds["track_name"] + " · " + preds["main_artist"]
         st.dataframe(
-            preds, hide_index=True, width="stretch", height=330,
+            preds[["rank", "song", "prob_up"]], hide_index=True, width="stretch", height=330,
             column_config={
                 "rank": st.column_config.NumberColumn("Lugar", format="%d", width="small"),
-                "track_name": st.column_config.TextColumn("Canción", width="medium"),
-                "main_artist": st.column_config.TextColumn("Artista", width="small"),
+                "song": st.column_config.TextColumn("Canción · artista", width="large"),
                 "prob_up": st.column_config.ProgressColumn("Prob. de subir", format="percent",
                                                            min_value=0, max_value=1, width="small"),
             })

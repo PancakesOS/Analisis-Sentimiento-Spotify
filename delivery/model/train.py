@@ -1,9 +1,10 @@
 """train: regresión logística que estima si una canción del top 50 sube la semana siguiente.
 
 Responde la segunda parte de la pregunta P2 y el objetivo 7 del RFC.
-Corre cada hora con cron, pero solo vuelve a entrenar cuando cambian los
-datos (una semana nueva del chart o comentarios nuevos de semanas viejas);
-las predicciones de la semana más reciente sí se recalculan cada vez.
+Es la biblioteca del modelo. La usan dos pasos del orquestador:
+warehouse/gold/model_run.py (fit: entrena solo si cambiaron los datos) y
+warehouse/gold/model_prediction.py (predict_latest: la probabilidad de
+subir de cada canción de la semana más reciente).
 
 Datos: v_model_dataset, una fila por canción del top 50 y semana, solo
 con MIN_COMMENTS comentarios o más en la semana (sin comentarios no hay
@@ -49,8 +50,6 @@ model_run y las predicciones a model_prediction.
 import hashlib
 import json
 import os
-import sys
-import time
 
 import joblib
 import numpy as np
@@ -63,9 +62,8 @@ from sklearn.model_selection import GroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from common.jobs import STATE_DIR, pg_params, setup_logging, single_run
+from common.jobs import STATE_DIR
 
-JOB = "train"
 MODEL_DIR = STATE_DIR / "models"
 MIN_COMMENTS = 5
 TEST_WEEKS = 3
@@ -167,84 +165,68 @@ def r4(value):
     return None if value is None else round(value, 4)
 
 
-def run(log, pg: dict) -> int:
-    started = time.monotonic()
-    errors, outcome, predictions = 0, "sin_cambios", 0
-    try:
-        with psycopg.connect(**pg, connect_timeout=10, autocommit=True) as conn:
-            cur = conn.execute(DATASET_SQL, (MIN_COMMENTS,))
-            df = pd.DataFrame(cur.fetchall(), columns=[c.name for c in cur.description])
-            labeled = df[df["went_up"].notna()].reset_index(drop=True)
-            weeks = sorted(labeled["week_key"].unique())
-            log.info("inicio; filas=%d etiquetadas=%d semanas_etiquetadas=%d min_comentarios=%d",
-                     len(df), len(labeled), len(weeks), MIN_COMMENTS)
+def load_dataset(conn) -> pd.DataFrame:
+    cur = conn.execute(DATASET_SQL, (MIN_COMMENTS,))
+    return pd.DataFrame(cur.fetchall(), columns=[c.name for c in cur.description])
 
-            run_id = None
-            if len(weeks) <= TEST_WEEKS:
-                outcome = "pocos_datos"
-                log.warning("solo hay %d semanas con reacción y semana siguiente; hacen falta más "
-                            "de %d para separar la prueba", len(weeks), TEST_WEEKS)
-            else:
-                test_weeks = weeks[-TEST_WEEKS:]
-                train = labeled[~labeled["week_key"].isin(test_weeks)]
-                test = labeled[labeled["week_key"].isin(test_weeks)]
-                y_train = train["went_up"].astype(int).to_numpy()
-                y_test = test["went_up"].astype(int).to_numpy()
-                if len(train) < MIN_TRAIN_ROWS or len(set(y_train)) < 2:
-                    outcome = "pocos_datos"
-                    log.warning("entrenamiento con %d filas y clases %s; hacen falta %d filas y "
-                                "las dos clases", len(train), sorted(set(y_train)), MIN_TRAIN_ROWS)
-                else:
-                    fp = fingerprint(labeled)
-                    row = conn.execute("SELECT run_id FROM model_run WHERE data_fingerprint = %s",
-                                       (fp,)).fetchone()
-                    if row:
-                        run_id = row[0]
-                        log.info("los datos no cambiaron (run_id=%d); no se vuelve a entrenar",
-                                 run_id)
-                    else:
-                        model = make_classifier(train, y_train)
-                        metrics = evaluate(model, build_features(test), y_test,
-                                           test["went_up_last_week"].astype(int).to_numpy())
-                        path = save_model(model, f"model_{fp}.joblib")
-                        coefs = dict(zip(FEATURES, model[-1].coef_[0].round(4).tolist()))
-                        coefs["intercepto"] = round(float(model[-1].intercept_[0]), 4)
-                        coefs["C"] = float(model[-1].C_[0])
-                        with conn.transaction():
-                            run_id = conn.execute(SAVE_RUN_SQL, {
-                                "fingerprint": fp,
-                                "library_version": f"scikit-learn {sklearn.__version__}",
-                                "features": FEATURES,
-                                "train_from_week": int(train["week_key"].min()),
-                                "train_to_week": int(train["week_key"].max()),
-                                "test_from_week": int(min(test_weeks)),
-                                "test_to_week": int(max(test_weeks)),
-                                "n_train": len(train), "n_test": len(test),
-                                "train_positive_rate": r4(float(y_train.mean())),
-                                "test_positive_rate": r4(float(y_test.mean())),
-                                **{k: r4(v) for k, v in metrics.items()},
-                                "coefficients": json.dumps(coefs),
-                                "model_path": str(path),
-                            }).fetchone()[0]
-                        outcome = "entrenado"
-                        log.info("modelo nuevo run_id=%d: auc=%s baseline_auc=%s accuracy=%.3f "
-                                 "baseline_accuracy=%.3f n_train=%d n_test=%d C=%s", run_id,
-                                 r4(metrics["auc"]), r4(metrics["baseline_auc"]),
-                                 metrics["accuracy"], metrics["baseline_accuracy"],
-                                 len(train), len(test), coefs["C"])
 
-            if run_id is not None:
-                predictions = predict_latest(conn, df, run_id)
-    except psycopg.OperationalError as e:
-        errors += 1
-        log.error("No se pudo conectar a PostgreSQL; se reintenta en la siguiente corrida: %s", e)
-    except Exception:
-        errors += 1
-        log.exception("Error inesperado; se queda el modelo anterior")
-    finally:
-        log.info("fin; duracion=%.1fs resultado=%s predicciones=%d errores=%d",
-                 time.monotonic() - started, outcome, predictions, errors)
-    return errors
+def fit(conn, log) -> dict:
+    """Entrena si los datos cambiaron. Regresa outcome, run_id vigente y filas leídas.
+
+    outcome: entrenado, sin_cambios (misma huella de datos) o pocos_datos.
+    """
+    df = load_dataset(conn)
+    labeled = df[df["went_up"].notna()].reset_index(drop=True)
+    weeks = sorted(labeled["week_key"].unique())
+    summary = {"outcome": "pocos_datos", "run_id": None, "read": len(df),
+               "labeled": len(labeled), "weeks": len(weeks)}
+    if len(weeks) <= TEST_WEEKS:
+        log.warning("solo hay %d semanas con reacción y semana siguiente; hacen falta más de %d "
+                    "para separar la prueba", len(weeks), TEST_WEEKS)
+        return summary
+    test_weeks = weeks[-TEST_WEEKS:]
+    train = labeled[~labeled["week_key"].isin(test_weeks)]
+    test = labeled[labeled["week_key"].isin(test_weeks)]
+    y_train = train["went_up"].astype(int).to_numpy()
+    y_test = test["went_up"].astype(int).to_numpy()
+    if len(train) < MIN_TRAIN_ROWS or len(set(y_train)) < 2:
+        log.warning("entrenamiento con %d filas y clases %s; hacen falta %d filas y las dos "
+                    "clases", len(train), sorted(set(y_train)), MIN_TRAIN_ROWS)
+        return summary
+    fp = fingerprint(labeled)
+    row = conn.execute("SELECT run_id FROM model_run WHERE data_fingerprint = %s",
+                       (fp,)).fetchone()
+    if row:
+        summary.update(outcome="sin_cambios", run_id=row[0])
+        return summary
+    model = make_classifier(train, y_train)
+    metrics = evaluate(model, build_features(test), y_test,
+                       test["went_up_last_week"].astype(int).to_numpy())
+    path = save_model(model, f"model_{fp}.joblib")
+    coefs = dict(zip(FEATURES, model[-1].coef_[0].round(4).tolist()))
+    coefs["intercepto"] = round(float(model[-1].intercept_[0]), 4)
+    coefs["C"] = float(model[-1].C_[0])
+    with conn.transaction():
+        run_id = conn.execute(SAVE_RUN_SQL, {
+            "fingerprint": fp,
+            "library_version": f"scikit-learn {sklearn.__version__}",
+            "features": FEATURES,
+            "train_from_week": int(train["week_key"].min()),
+            "train_to_week": int(train["week_key"].max()),
+            "test_from_week": int(min(test_weeks)),
+            "test_to_week": int(max(test_weeks)),
+            "n_train": len(train), "n_test": len(test),
+            "train_positive_rate": r4(float(y_train.mean())),
+            "test_positive_rate": r4(float(y_test.mean())),
+            **{k: r4(v) for k, v in metrics.items()},
+            "coefficients": json.dumps(coefs),
+            "model_path": str(path),
+        }).fetchone()[0]
+    log.info("modelo nuevo run_id=%d: auc=%s baseline_auc=%s n_train=%d n_test=%d C=%s", run_id,
+             r4(metrics["auc"]), r4(metrics["baseline_auc"]), len(train), len(test), coefs["C"])
+    summary.update(outcome="entrenado", run_id=run_id, auc=r4(metrics["auc"]),
+                   baseline_auc=r4(metrics["baseline_auc"]))
+    return summary
 
 
 def predict_latest(conn, df: pd.DataFrame, run_id: int) -> int:
@@ -274,22 +256,3 @@ def predict_latest(conn, df: pd.DataFrame, run_id: int) -> int:
                       IS DISTINCT FROM (EXCLUDED.run_id, EXCLUDED.prob_up)
                 """, rows)
     return len(rows)
-
-
-def main() -> None:
-    log = setup_logging(JOB)
-    try:
-        pg = pg_params()
-    except KeyError as e:
-        log.error("Falta la variable de entorno %s: revisa .env y docker-compose.yml", e)
-        sys.exit(1)
-    with single_run(JOB) as acquired:
-        if not acquired:
-            log.warning("Otra corrida de %s sigue en curso; esta se omite", JOB)
-            return
-        errors = run(log, pg)
-    sys.exit(1 if errors else 0)
-
-
-if __name__ == "__main__":
-    main()

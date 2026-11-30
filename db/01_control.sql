@@ -1,13 +1,17 @@
 -- =====================================================================
--- 01_control.sql · Tablas de control del flujo
+-- 01_control.sql · Esquemas de las capas y tablas de control del flujo
 -- =====================================================================
 -- No forman parte del modelo estrella: registran qué ya se hizo, para
 -- que cada trabajo se pueda correr dos veces sin duplicar datos ni
 -- gastar cuota de YouTube de más (RFC, secciones 7 c y 7 d).
 --
---   * etl_loaded_file: cada CSV del chart que vio chart_loader.
+--   * etl_loaded_file: cada CSV del chart que llegó a silver (o se rechazó).
 --   * etl_quota_usage: unidades de cuota de YouTube gastadas por día.
 --   * video_watermark: hasta qué comentario se leyó cada video.
+--   * etl_run:         registro de corridas: cada paso, con su hora y sus
+--                      filas leídas, escritas y rechazadas.
+--   * etl_checkpoint:  punto de control de cada paso incremental.
+--   * rejected_row:    filas rechazadas por mal formadas, con su motivo.
 --
 -- Se ejecuta solo cuando el volumen de PostgreSQL está vacío. Usa
 -- IF NOT EXISTS para poder correrlo también a mano con psql. Ninguna FK
@@ -15,22 +19,26 @@
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
--- Capas del almacén (ver docs/data_warehouse.md):
---   bronce   la zona cruda: archivos tal como llegaron, en el volumen raw
---            (fuera de la base);
---   silver   (plata) el modelo dimensional limpio, a grano atómico;
---   gold     (oro) agregados y vistas de negocio que lee el dashboard;
---   control  el estado de los trabajos y la validación manual.
+-- Capas del almacén (ver docs/data_warehouse.md), cada una en su esquema:
+--   bronze   cada registro tal como llegó de la fuente (02_bronze.sql);
+--   silver   el modelo dimensional limpio, a grano atómico (03_silver.sql);
+--   gold     agregados, vistas de negocio y modelo (04_gold.sql y las
+--            vistas de warehouse/gold/);
+--   control  el estado de los trabajos, el registro de corridas y la
+--            validación manual.
 -- La base busca las tablas en silver, gold y control (search_path), así
--- que el código las nombra sin esquema. Cada archivo de db/ fija su
--- search_path para crear sus tablas en la capa que les toca.
+-- que el código las nombra sin esquema; las de bronze siempre se nombran
+-- con su esquema. Cada archivo de db/ fija su search_path para crear sus
+-- tablas en la capa que les toca.
 -- ---------------------------------------------------------------------
+CREATE SCHEMA IF NOT EXISTS bronze;
 CREATE SCHEMA IF NOT EXISTS silver;
 CREATE SCHEMA IF NOT EXISTS gold;
 CREATE SCHEMA IF NOT EXISTS control;
+COMMENT ON SCHEMA bronze  IS 'Bronce: cada registro tal como llegó de la fuente, sin limpiar';
 COMMENT ON SCHEMA silver  IS 'Plata: modelo dimensional limpio, deduplicado y conformado, a grano atómico';
 COMMENT ON SCHEMA gold    IS 'Oro: agregados, vistas de negocio y resultados del modelo';
-COMMENT ON SCHEMA control IS 'Estado de los trabajos (archivos cargados, cuota, marcas de agua) y validación manual';
+COMMENT ON SCHEMA control IS 'Estado de los trabajos (archivos cargados, cuota, marcas de agua, puntos de control), registro de corridas y validación manual';
 DO $$
 BEGIN
     EXECUTE format('ALTER DATABASE %I SET search_path TO silver, gold, control, public',
@@ -121,4 +129,69 @@ CREATE TABLE IF NOT EXISTS video_watermark (
     disabled_reason     text,
     updated_at          timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT video_watermark_pkey PRIMARY KEY (video_id)
+);
+
+
+-- ---------------------------------------------------------------------
+-- etl_run: registro de corridas. Un renglón por paso y corrida.
+--   * run_id agrupa los pasos de una misma corrida del orquestador
+--     (warehouse/run.py); los trabajos de ingesta (lyrics_fetcher,
+--     video_finder, stats_snapshot, comments_producer) usan su propio
+--     run_id.
+--   * rows_read / rows_written / rows_rejected: filas leídas de la capa
+--     anterior, escritas en la tabla destino y rechazadas por mal
+--     formadas o por no cumplir una regla (el detalle por motivo va en
+--     detail).
+--   * status: ok, sin_cambios, error, omitido (no corrió porque una
+--     prueba bloqueante falló antes) o fallo (prueba de datos que falló).
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS etl_run (
+    run_id        bigint       NOT NULL,
+    step          text         NOT NULL,
+    layer         text         NOT NULL,
+    started_at    timestamptz  NOT NULL,
+    finished_at   timestamptz,
+    status        text         NOT NULL,
+    rows_read     bigint       NOT NULL DEFAULT 0,
+    rows_written  bigint       NOT NULL DEFAULT 0,
+    rows_rejected bigint       NOT NULL DEFAULT 0,
+    detail        jsonb,
+    CONSTRAINT etl_run_pkey         PRIMARY KEY (run_id, step),
+    CONSTRAINT etl_run_layer_check  CHECK (layer IN ('ingesta', 'bronze', 'silver', 'gold', 'pruebas', 'mantenimiento')),
+    CONSTRAINT etl_run_status_check CHECK (status IN ('corriendo', 'ok', 'sin_cambios', 'error', 'omitido', 'fallo'))
+);
+CREATE SEQUENCE IF NOT EXISTS etl_run_id_seq;
+CREATE INDEX IF NOT EXISTS etl_run_started_at_idx ON etl_run (started_at);
+
+
+-- ---------------------------------------------------------------------
+-- etl_checkpoint: punto de control de cada paso incremental. Cada
+-- corrida lee solo lo que está después de su punto de control y lo
+-- avanza en la misma transacción en que escribe, así que si falla, el
+-- punto no se mueve y la siguiente corrida repite lo que faltó.
+--   * value es jsonb porque cada paso guarda algo distinto: el último id
+--     de bronze que procesó, o el byte hasta el que leyó cada archivo.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS etl_checkpoint (
+    step       text         NOT NULL,
+    value      jsonb        NOT NULL,
+    updated_at timestamptz  NOT NULL DEFAULT now(),
+    CONSTRAINT etl_checkpoint_pkey PRIMARY KEY (step)
+);
+
+
+-- ---------------------------------------------------------------------
+-- rejected_row: filas que un paso no pudo cargar porque venían mal
+-- formadas (JSON inválido, campos faltantes, texto vacío, CSV inválido).
+-- Guarda la referencia al registro de bronze y el motivo, nunca el
+-- contenido (el texto de un comentario no se copia a otro lado). Las
+-- exclusiones por regla de negocio (duplicados, canciones en inglés) no
+-- se guardan aquí: solo se cuentan en etl_run.detail.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS rejected_row (
+    step        text         NOT NULL,
+    source_ref  text         NOT NULL,
+    reason      text         NOT NULL,
+    rejected_at timestamptz  NOT NULL DEFAULT now(),
+    CONSTRAINT rejected_row_pkey PRIMARY KEY (step, source_ref)
 );

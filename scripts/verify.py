@@ -11,7 +11,7 @@ los comentarios, el agregado semanal y las vistas de las preguntas.
   1. Cada CSV de la carpeta de entrada está registrado en etl_loaded_file.
   2. Cada semana cargada tiene en fact_chart_week tantas filas como dice
      su archivo, con rank del 1 al 200 sin repetir (puede faltar alguno
-     que Spotify retiró; chart_loader lo anota en etl_loaded_file.detail);
+     que Spotify retiró; silver lo anota en etl_loaded_file.detail);
      no hay semanas en fact_chart_week sin un archivo vigente.
   3. La copia de cada archivo vigente existe en la zona cruda y su sha256
      coincide.
@@ -26,19 +26,24 @@ los comentarios, el agregado semanal y las vistas de las preguntas.
      mensaje del crudo de comentarios trae campos del autor; ningún
      archivo del crudo tiene más de 30 días. Muestra la cobertura de
      videos del top 50 vigente.
-  8. Letras: cada canción con letra tiene su versión en el crudo; la
+  8. Letras: cada canción con letra tiene su respuesta de LRCLIB en bronze; la
      cobertura llega a la meta del RFC (85 %) cuando ya no hay pendientes.
-  9. Comentarios (conciliación crudo ↔ base): cada comentario válido del
-     crudo, hasta donde llegó comments_processor y de un video que
-     pertenece a una canción, está en fact_comment; fact_comment no tiene
-     filas de más de 30 días de ingeridas.
+  9. Comentarios (zona de aterrizaje → bronze → silver): cada línea del
+     crudo, hasta el punto de control de bronze, está en
+     bronze.youtube_comment; cada comentario válido de bronze, hasta el
+     punto de control de silver y de un video que pertenece a una canción,
+     está en fact_comment; las líneas mal formadas están en
+     control.rejected_row; fact_comment no tiene filas de más de 30 días.
  10. Agregado semanal: ninguna pareja canción–semana está pendiente de
      recalcular y, mientras sus comentarios sigan en la base, su
      n_comments coincide con fact_comment.
  11. Las vistas v_p1 a v_p7 y v_business_check existen y se pueden
      consultar.
- 12. Capas del almacén: cada tabla y vista está en su esquema (silver,
-     gold o control; ver docs/data_warehouse.md) y no queda nada en public.
+ 12. Capas del almacén: cada tabla y vista está en su esquema (bronze,
+     silver, gold o control; ver docs/data_warehouse.md) y no queda nada
+     en public.
+ 13. La última corrida del orquestador no tiene pasos con error ni pruebas
+     de datos que bloquean fallidas (control.etl_run).
 
 Termina con OK o con la lista de diferencias (y código de salida 1).
 """
@@ -52,10 +57,23 @@ from datetime import date, timedelta
 import psycopg
 
 from common.jobs import LANDING_DIR, RAW_DIR, pg_params, setup_logging
-from transform.aggregate_week import STALE_SQL
-from transform.comments_processor import (STATE_FILE, InvalidLine, load_video_songs, new_lines,
-                                          parse_comment)
 from transform.song_identity import PAIRS_SQL
+from warehouse.landing import new_lines
+from warehouse.registry import get_checkpoint
+from warehouse.silver.fact_comment import InvalidLine, load_video_songs, parse_comment
+
+# Parejas canción–semana con comentarios nuevos que gold todavía no refleja.
+STALE_SQL = """
+    SELECT to_char(d.chart_week_end, 'YYYYMMDD')::integer AS week_key, f.song_key
+    FROM fact_comment f
+    JOIN dim_date d ON d.date_key = f.date_key
+    LEFT JOIN song_week_reaction r
+           ON r.week_key = to_char(d.chart_week_end, 'YYYYMMDD')::integer
+          AND r.song_key = f.song_key
+    WHERE NOT f.discarded
+    GROUP BY 1, 2, r.last_ingested_at
+    HAVING r.last_ingested_at IS NULL OR max(f.ingested_at) > r.last_ingested_at
+"""
 
 JOB = "verify"
 CHARTS_LANDING = LANDING_DIR / "charts"
@@ -68,7 +86,7 @@ def check_landing(conn) -> list[str]:
     for path in files:
         sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
         if sha256 not in known:
-            diffs.append(f"{path.name}: todavía no se carga (espera la siguiente corrida de chart_loader)")
+            diffs.append(f"{path.name}: todavía no se carga (espera la siguiente corrida del orquestador)")
     return diffs
 
 
@@ -237,32 +255,47 @@ def check_lyrics(conn, log) -> list[str]:
              english, pending)
     if songs and pending == 0 and found / songs < LYRICS_GOAL:
         diffs.append(f"cobertura de letras {found / songs:.1%}, debajo de la meta de 85 %")
-    missing = 0
-    for uri, lrclib_id in conn.execute(
-            "SELECT spotify_uri, lrclib_id FROM dim_song WHERE lyrics_status = 'found'"):
-        path = RAW_DIR / "lyrics" / f"{uri.rsplit(':', 1)[-1]}.json"
-        if lrclib_id is None or not path.exists():
-            missing += 1
+    missing = conn.execute(
+        "SELECT count(*) FROM dim_song s WHERE s.lyrics_status = 'found' AND (s.lrclib_id IS NULL "
+        "OR NOT EXISTS (SELECT 1 FROM bronze.lyrics_response b WHERE b.spotify_uri = s.spotify_uri))"
+    ).fetchone()[0]
     if missing:
-        diffs.append(f"{missing} canciones con letra sin su versión en raw/lyrics/")
+        diffs.append(f"{missing} canciones con letra sin su respuesta de LRCLIB en bronze")
     return diffs
 
 
 def check_comments(conn, log) -> list[str]:
-    """Conciliación del crudo de comentarios contra fact_comment."""
+    """Conciliación de comentarios: zona de aterrizaje → bronze → silver."""
     diffs = []
-    offsets = json.loads(STATE_FILE.read_text(encoding="utf-8")).get("offsets", {}) \
-        if STATE_FILE.exists() else {}
-    video_song, excluded = load_video_songs(conn)
-    expected, not_processed, reasons = set(), 0, {}
-    for path in sorted((RAW_DIR / "comments").glob("*.log")) if (RAW_DIR / "comments").is_dir() else []:
+    # 1. Cada línea del crudo, hasta el punto de control de bronze, está en bronze.
+    offsets = get_checkpoint(conn, "bronze.youtube_comment", {})
+    in_bronze = dict(conn.execute(
+        "SELECT landing_file, count(*) FROM bronze.youtube_comment GROUP BY 1").fetchall())
+    landing_lines, pending_lines = 0, 0
+    folder = RAW_DIR / "comments"
+    for path in sorted(folder.glob("*.log")) if folder.is_dir() else []:
         upto = offsets.get(path.name, 0)
-        for text, end in new_lines(path, 0):
-            if end > upto:
+        lines = [end for text, end in new_lines(path, 0) if text.strip()]
+        loaded = sum(1 for end in lines if end <= upto)
+        landing_lines += loaded
+        pending_lines += len(lines) - loaded
+        if in_bronze.get(path.name, 0) != loaded:
+            diffs.append(f"{path.name}: {loaded} líneas hasta el punto de control y "
+                         f"{in_bronze.get(path.name, 0)} en bronze.youtube_comment")
+
+    # 2. Cada comentario válido de bronze, hasta el punto de control de silver, está en silver.
+    last_id = int(get_checkpoint(conn, "silver.fact_comment", {"last_id": 0})["last_id"])
+    video_song, excluded = load_video_songs(conn)
+    expected, reasons, not_processed = set(), {}, 0
+    with conn.cursor(name="verify_bronze_comments") as cur:
+        cur.itersize = 20_000
+        cur.execute("SELECT id, raw_line FROM bronze.youtube_comment ORDER BY id")
+        for bronze_id, line in cur:
+            if bronze_id > last_id:
                 not_processed += 1
                 continue
             try:
-                c = parse_comment(text)
+                c = parse_comment(line)
             except InvalidLine as e:
                 reasons[e.reason] = reasons.get(e.reason, 0) + 1
                 continue
@@ -274,15 +307,23 @@ def check_comments(conn, log) -> list[str]:
                 expected.add(c["comment_id"])
     present = {r[0] for r in conn.execute(
         "SELECT comment_id FROM fact_comment WHERE comment_id = ANY(%s)", (list(expected),))}
+    rejected = conn.execute("SELECT count(*) FROM control.rejected_row "
+                            "WHERE step = 'silver.fact_comment'").fetchone()[0]
+    malformed = sum(reasons.get(r, 0) for r in ("json_invalido", "campos_invalidos", "vacio"))
     total, old = conn.execute(
         "SELECT count(*), count(*) FILTER (WHERE ingested_at < now() - interval '30 days') "
         "FROM fact_comment").fetchone()
-    log.info("comentarios: %d únicos válidos en el crudo procesado, %d en fact_comment (total %d), "
-             "%d líneas aún sin procesar, descartes por motivo %s", len(expected), len(present),
-             total, not_processed, reasons or "{}")
+    log.info("comentarios: %d líneas del crudo en bronze (%d por cargar); %d comentarios únicos "
+             "válidos en bronze ya procesado, %d en fact_comment (total %d), %d líneas de bronze "
+             "por procesar; descartes por motivo %s; %d filas en control.rejected_row",
+             landing_lines, pending_lines, len(expected), len(present), total, not_processed,
+             reasons or "{}", rejected)
     if expected - present:
-        diffs.append(f"{len(expected - present)} comentarios del crudo procesado no están en "
+        diffs.append(f"{len(expected - present)} comentarios válidos de bronze no están en "
                      f"fact_comment (ej. {sorted(expected - present)[:3]})")
+    if malformed != rejected:
+        diffs.append(f"{malformed} líneas mal formadas en bronze y {rejected} en "
+                     "control.rejected_row")
     if old:
         diffs.append(f"{old} filas de fact_comment con más de 30 días de ingeridas")
     return diffs
@@ -294,7 +335,7 @@ def check_reaction(conn, log) -> list[str]:
     stale = conn.execute(STALE_SQL).fetchall()
     if stale:
         diffs.append(f"{len(stale)} parejas canción–semana pendientes de recalcular "
-                     "(¿corrió aggregate_week después de comments_processor?)")
+                     "(¿corrió el orquestador completo?)")
     mismatched = conn.execute(
         """
         SELECT count(*) FROM song_week_reaction r
@@ -330,8 +371,10 @@ def check_views(conn, log) -> list[str]:
 # Capa de cada tabla y vista (docs/data_warehouse.md). El bronce es la zona
 # cruda, fuera de la base; check_raw (3) y check_comments (9) la concilian.
 LAYERS = {
+    "bronze": ["chart_record", "youtube_comment", "lyrics_response", "youtube_search",
+               "youtube_stats"],
     "control": ["etl_loaded_file", "etl_quota_usage", "video_watermark", "sentiment_label",
-                "video_check"],
+                "video_check", "etl_run", "etl_checkpoint", "rejected_row"],
     "silver": ["dim_date", "dim_artist", "dim_song", "song_uri", "song_artist",
                "fact_chart_week", "fact_comment", "fact_video_daily"],
     "gold": ["song_week_reaction", "model_run", "model_prediction", "v_chart_week", "v_label",
@@ -344,7 +387,7 @@ def check_layers(conn, log) -> list[str]:
     """Cada objeto está en la capa que le toca y no queda nada suelto en public."""
     found = {name: schema for schema, name in conn.execute(
         "SELECT table_schema, table_name FROM information_schema.tables "
-        "WHERE table_schema IN ('public', 'silver', 'gold', 'control')")}
+        "WHERE table_schema IN ('public', 'bronze', 'silver', 'gold', 'control')")}
     diffs = []
     for schema, names in LAYERS.items():
         for name in names:
@@ -354,7 +397,29 @@ def check_layers(conn, log) -> list[str]:
     if extra:
         diffs.append(f"objetos sueltos en public: {extra}")
     log.info("capas: %s", " ".join(f"{s}={sum(1 for v in found.values() if v == s)}"
-                                    for s in ("silver", "gold", "control")))
+                                    for s in ("bronze", "silver", "gold", "control")))
+    return diffs
+
+
+def check_last_run(conn, log) -> list[str]:
+    """La última corrida completa del orquestador: sin pasos con error ni pruebas que bloquean fallidas."""
+    row = conn.execute(
+        "SELECT run_id, min(started_at) FROM control.etl_run "
+        "WHERE layer IN ('bronze', 'silver', 'gold', 'pruebas') "
+        "GROUP BY run_id ORDER BY run_id DESC LIMIT 1").fetchone()
+    if row is None:
+        return ["el orquestador todavía no corre (control.etl_run vacío)"]
+    run_id, started = row
+    rows = conn.execute(
+        "SELECT step, status, rows_read, rows_written, rows_rejected, detail ->> 'severidad' "
+        "FROM control.etl_run WHERE run_id = %s ORDER BY started_at", (run_id,)).fetchall()
+    log.info("corrida %d (%s): %d pasos; %s", run_id, started, len(rows),
+             ", ".join(f"{st}={sum(1 for r in rows if r[1] == st)}"
+                       for st in ("ok", "sin_cambios", "omitido", "error", "fallo")))
+    diffs = [f"paso {step}: error" for step, status, *_ in rows if status == "error"]
+    diffs += [f"prueba {step}: falló y bloquea ({rejected} filas malas)"
+              for step, status, _, _, rejected, severity in rows
+              if status == "fallo" and severity == "bloquea"]
     return diffs
 
 
@@ -395,7 +460,8 @@ def main() -> None:
                 ("9. Comentarios: crudo = fact_comment", check_comments(conn, log)),
                 ("10. Reacción por canción y semana", check_reaction(conn, log)),
                 ("11. Vistas de las preguntas", check_views(conn, log)),
-                ("12. Capas del almacén (silver, gold, control)", check_layers(conn, log)),
+                ("12. Capas del almacén (bronze, silver, gold, control)", check_layers(conn, log)),
+                ("13. Última corrida del orquestador", check_last_run(conn, log)),
             ]
     except psycopg.OperationalError as e:
         log.error("No se pudo conectar a PostgreSQL: %s", e)

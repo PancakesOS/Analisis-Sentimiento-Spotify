@@ -88,10 +88,12 @@ with left:
     trend = data.query("SELECT week_end, mood_index FROM v_p3 WHERE recency <= 26 "
                        "AND mood_index IS NOT NULL ORDER BY week_end")
     if trend.empty:
-        ui.empty("Sin letras analizadas todavía", "lyrics_processor corre cada hora.")
+        ui.empty("Sin letras analizadas todavía", "El orquestador las analiza en cuanto llegan.")
     else:
         base = alt.Chart(trend).encode(x=alt.X("week_end:T", title=None,
-                                               axis=alt.Axis(format="%d %b", labelAngle=0)))
+                                               axis=alt.Axis(format="%b %Y", labelAngle=0,
+                                                             tickCount="month",
+                                                             labelOverlap=True)))
         area = base.mark_area(line={"color": ui.TOKENS["accent"], "strokeWidth": 2.5},
                               color=alt.Gradient(gradient="linear", stops=[
                                   alt.GradientStop(color="rgba(57,135,229,0.0)", offset=0),

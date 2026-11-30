@@ -17,7 +17,7 @@ services:
       TZ: America/Mexico_City                 # Las fechas con zona se muestran en hora de México
       PGTZ: America/Mexico_City
     volumes:
-      - ./db:/docker-entrypoint-initdb.d:ro   # 01 a 05 (control, estrella, vistas, modelo, validación): solo corren con el volumen vacío
+      - ./db:/docker-entrypoint-initdb.d:ro   # 01 a 05 (control, bronze, silver, gold, validación): solo corren con el volumen vacío
       - pgdata:/var/lib/postgresql            # Los datos sobreviven a docker compose down (sin -v)
     # Sin "ports": nada fuera de Docker necesita la base, y así no choca con
     # otro PostgreSQL en el puerto 5432. Para consultarla:

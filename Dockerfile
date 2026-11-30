@@ -43,6 +43,7 @@ ENV HF_HUB_OFFLINE=1 \
 COPY common/ common/
 COPY ingestion/ ingestion/
 COPY transform/ transform/
+COPY warehouse/ warehouse/
 COPY delivery/ delivery/
 COPY scripts/ scripts/
 COPY tests/ tests/

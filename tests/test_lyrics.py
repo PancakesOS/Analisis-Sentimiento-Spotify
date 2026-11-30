@@ -8,7 +8,7 @@ inventadas: no se copia texto con derechos de autor.
 import unittest
 from dataclasses import dataclass
 
-from transform.lyrics_processor import combine, guess_language, split_stanzas
+from warehouse.silver.dim_song_lyrics import combine, guess_language, split_stanzas
 from transform.match import choose_lyrics, consensus_key, lyrics_text
 
 VERSION_A = "Primera línea de prueba\nSegunda línea de prueba\nTercera línea\n\nCoro de prueba"

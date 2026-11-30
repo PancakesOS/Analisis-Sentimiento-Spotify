@@ -1,5 +1,5 @@
 -- =====================================================================
--- 04_model.sql · Resultados del modelo predictivo
+-- 04_gold.sql · Capa gold: reacción semanal y resultados del modelo
 -- =====================================================================
 -- delivery/model/train.py entrena una regresión logística que estima si
 -- una canción del top 50 sube en el chart la semana siguiente (RFC,
@@ -9,6 +9,42 @@
 
 SET search_path TO gold, silver, control, public;   -- las tablas de este archivo van a gold
 
+
+
+-- ---------------------------------------------------------------------
+-- song_week_reaction. Grano: una canción en una semana del chart
+-- (agregado de fact_comment sin los descartados).
+--   * pct_pos, pct_neu y pct_neg son proporciones de 0 a 1 que suman 1.
+--   * avg_score es el promedio de score, de -1 a 1.
+--   * dominant_emotion: la emoción más frecuente sin contar "others".
+--   * La transformación está en warehouse/gold/song_week_reaction.sql:
+--     recalcula desde cero (DELETE + INSERT) solo las parejas
+--     canción–semana que cambiaron, así que correrla dos veces da lo
+--     mismo. Es lo único que queda de los comentarios después de 30 días.
+--   * last_ingested_at: el ingested_at más reciente de los comentarios
+--     con que se calculó. Si llega un comentario más nuevo de la misma
+--     pareja, la transformación sabe que debe recalcularla.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS song_week_reaction (
+    week_key         integer      NOT NULL,
+    song_key         integer      NOT NULL,
+    n_comments       integer      NOT NULL,
+    pct_pos          numeric(5,4) NOT NULL,
+    pct_neu          numeric(5,4) NOT NULL,
+    pct_neg          numeric(5,4) NOT NULL,
+    avg_score        numeric(5,4) NOT NULL,
+    dominant_emotion text,
+    updated_at       timestamptz  NOT NULL DEFAULT now(),
+    last_ingested_at timestamptz  NOT NULL,
+    CONSTRAINT song_week_reaction_pkey       PRIMARY KEY (week_key, song_key),
+    CONSTRAINT song_week_reaction_week_fkey  FOREIGN KEY (week_key) REFERENCES dim_date (date_key),
+    CONSTRAINT song_week_reaction_song_fkey  FOREIGN KEY (song_key) REFERENCES dim_song (song_key),
+    CONSTRAINT song_week_reaction_n_check    CHECK (n_comments > 0),
+    CONSTRAINT song_week_reaction_pct_check  CHECK (
+        pct_pos BETWEEN 0 AND 1 AND pct_neu BETWEEN 0 AND 1 AND pct_neg BETWEEN 0 AND 1
+    ),
+    CONSTRAINT song_week_reaction_score_check CHECK (avg_score BETWEEN -1 AND 1)
+);
 
 
 -- ---------------------------------------------------------------------

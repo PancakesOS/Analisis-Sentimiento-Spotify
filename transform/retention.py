@@ -18,12 +18,13 @@ mensajes 7 días, menos que el límite.
 import re
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import psycopg
 
 from common.jobs import RAW_DIR, pg_params, setup_logging, single_run
+from warehouse.registry import record_job
 
 JOB = "retention"
 COMMENTS_RAW = RAW_DIR / "comments"
@@ -34,7 +35,8 @@ FILE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log$")
 
 
 def run(log, pg: dict) -> int:
-    started = time.monotonic()
+    started, started_utc = time.monotonic(), datetime.now(timezone.utc)
+    bronze_deleted = 0
     cutoff_day = datetime.now(MEXICO).date() - timedelta(days=KEEP_DAYS)
     files_deleted, rows_deleted, errors = 0, 0, 0
     log.info("inicio; se borra lo anterior a %s", cutoff_day)
@@ -63,6 +65,22 @@ def run(log, pg: dict) -> int:
                 rows_deleted += deleted
                 if deleted < BATCH:
                     break
+            # Y las mismas líneas en bronze (el texto como llegó de Kafka).
+            while True:
+                with conn.transaction():
+                    deleted = conn.execute(
+                        """
+                        DELETE FROM bronze.youtube_comment
+                        WHERE id IN (
+                            SELECT id FROM bronze.youtube_comment
+                            WHERE loaded_at < now() - make_interval(days => %s)
+                            LIMIT %s)
+                        """,
+                        (KEEP_DAYS, BATCH),
+                    ).rowcount
+                bronze_deleted += deleted
+                if deleted < BATCH:
+                    break
     except psycopg.OperationalError as e:
         errors += 1
         log.error("No se pudo conectar a PostgreSQL; se reintenta en la siguiente hora: %s", e)
@@ -70,8 +88,14 @@ def run(log, pg: dict) -> int:
         errors += 1
         log.exception("Error inesperado; se reintenta en la siguiente hora")
     finally:
-        log.info("fin; duracion=%.1fs archivos_borrados=%d filas_borradas=%d errores=%d",
-                 time.monotonic() - started, files_deleted, rows_deleted, errors)
+        log.info("fin; duracion=%.1fs archivos_borrados=%d filas_borradas=%d "
+                 "filas_bronze_borradas=%d errores=%d", time.monotonic() - started,
+                 files_deleted, rows_deleted, bronze_deleted, errors)
+        if files_deleted or rows_deleted or bronze_deleted or errors:
+            record_job(pg, "mantenimiento.retention", "mantenimiento", started_utc,
+                       "error" if errors else "ok", written=rows_deleted + bronze_deleted,
+                       detail={"archivos_borrados": files_deleted,
+                               "filas_silver": rows_deleted, "filas_bronze": bronze_deleted})
     return errors
 
 

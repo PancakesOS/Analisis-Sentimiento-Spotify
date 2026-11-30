@@ -110,10 +110,15 @@ with right:
                      alt.Tooltip("n_comments:Q", title="Comentarios", format=",")],
         ).add_params(hover)
         named = scatter_df[scatter_df["is_mine"] | (scatter_df["position"] <= 5)]
-        txt = alt.Chart(named).mark_text(align="left", dx=10, dy=-6, fontSize=11,
-                                         color=ui.TOKENS["text_2"]).encode(
+        # Las etiquetas de los puntos de la derecha van a su izquierda, para no salirse del borde.
+        right_side = named["pct_streams"] > named["pct_streams"].max() * 0.6
+        txt_left = alt.Chart(named[~right_side]).mark_text(
+            align="left", dx=10, dy=-6, fontSize=11, color=ui.TOKENS["text_2"]).encode(
             x="pct_streams:Q", y="avg_reaction:Q", text="label_name:N")
-        layers = pts + txt
+        txt_right = alt.Chart(named[right_side]).mark_text(
+            align="right", dx=-12, dy=-8, fontSize=11, color=ui.TOKENS["text_2"]).encode(
+            x="pct_streams:Q", y="avg_reaction:Q", text="label_name:N")
+        layers = pts + txt_left + txt_right
         if chart_reaction is not None:
             layers = alt.Chart().mark_rule(strokeDash=[4, 4], color=ui.TOKENS["axis"]).encode(
                 y=alt.datum(chart_reaction)) + layers

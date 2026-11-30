@@ -8,7 +8,8 @@ Viene del consumer de la Tarea 4, con dos cambios:
   * No copia el contenido de los mensajes a su log, solo conteos: el log
     no se borra a los 30 días y no debe guardar texto de comentarios.
 
-No interpreta ni filtra nada: eso le toca a comments_processor.
+No interpreta ni filtra nada: el orquestador copia el archivo a bronze y la
+validación es de silver (warehouse/silver/fact_comment.py).
 
 Entrega «al menos una vez»: el offset de un mensaje se le confirma a Kafka
 solo DESPUÉS de escribirlo en el crudo. Si el consumer se cae a la mitad,

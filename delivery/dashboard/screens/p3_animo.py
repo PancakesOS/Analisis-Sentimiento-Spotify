@@ -22,7 +22,7 @@ ui.hero("Pregunta 3 · Ánimo del top", "¿Más triste o más alegre que hace un
 df = data.query("SELECT * FROM v_p3 WHERE mood_index IS NOT NULL ORDER BY week_end")
 if df.empty:
     ui.empty("Sin letras analizadas todavía",
-             "lyrics_fetcher busca las letras en LRCLIB y lyrics_processor calcula su sentimiento "
+             "lyrics_fetcher busca las letras en LRCLIB y el orquestador calcula su sentimiento "
              "cada hora.")
     st.stop()
 

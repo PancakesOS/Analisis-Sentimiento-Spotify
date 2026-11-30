@@ -18,7 +18,7 @@ no hace ninguna llamada. LRCLIB es gratuito, no pide key y no tiene cuota.
      actualiza lyrics_status (found, not_found o instrumental), lrclib_id
      y lyrics_checked_at. Una canción, una transacción.
   5. Si la versión elegida cambió, borra el sentimiento anterior de la
-     letra para que lyrics_processor la vuelva a analizar.
+     letra para que el orquestador (silver/dim_song_lyrics.py) la vuelva a analizar.
 
 Si LRCLIB falla 5 veces seguidas, la corrida se detiene y lo que faltó se
 intenta en la siguiente hora.
@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 import psycopg
 
 from common.jobs import RAW_DIR, pg_params, setup_logging, single_run
+from warehouse.registry import record_job
 from transform.match import choose_lyrics
 from transform.normalize import search_title
 
@@ -149,7 +150,7 @@ def fetch_song(track_name: str, artists: list[str]):
 
 
 def run(log, pg: dict, max_songs: int | None) -> int:
-    started = time.monotonic()
+    started, started_utc = time.monotonic(), datetime.now(timezone.utc)
     stats = Counter()
     pending = []
     try:
@@ -203,6 +204,13 @@ def run(log, pg: dict, max_songs: int | None) -> int:
                  time.monotonic() - started, len(pending), stats["found"], stats["instrumental"],
                  stats["not_found"], stats["busqueda_libre"], stats["version_cambiada"],
                  stats["errores"])
+        if pending:
+            record_job(pg, "ingesta.lyrics_fetcher", "ingesta", started_utc,
+                       "error" if stats["errores"] else "ok", read=len(pending),
+                       written=stats["found"] + stats["instrumental"],
+                       rejected=stats["not_found"],
+                       detail={k: stats[k] for k in ("busqueda_libre", "version_cambiada")
+                               if stats[k]})
     return stats["errores"]
 
 

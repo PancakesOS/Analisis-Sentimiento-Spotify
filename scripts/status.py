@@ -10,7 +10,9 @@ avisa si logs/cron_errors.log tiene algo (lo que un trabajo escribió a la
 salida de errores).
 
 Es lo primero que se corre cuando algo parece fallar; el manual de
-operación (docs/operacion.md) dice qué hacer con cada caso.
+operación (docs/operacion.md) dice qué hacer con cada caso. El detalle
+de cada paso del orquestador (hora y filas leídas, escritas y
+rechazadas) está en la tabla control.etl_run.
 """
 
 import re
@@ -25,16 +27,12 @@ LINE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4}) (\w+) [\w
 
 # Cada cuánto debe terminar cada trabajo (con holgura); None = no tiene horario.
 EXPECTED = {
-    "chart_loader": timedelta(minutes=30),
+    "warehouse": timedelta(minutes=45),
     "video_finder": timedelta(hours=2),
-    "stats_snapshot": timedelta(minutes=30),
+    "stats_snapshot": timedelta(hours=2),
     "comments_producer": timedelta(hours=2),
-    "comments_processor": timedelta(hours=2),
-    "aggregate_week": timedelta(hours=2),
     "lyrics_fetcher": timedelta(hours=2),
-    "lyrics_processor": timedelta(hours=2),
     "retention": timedelta(hours=2),
-    "train": timedelta(hours=2),
     "consumer": None,
     "verify": None,
     "check_idempotency": None,
@@ -86,7 +84,8 @@ def main() -> None:
             t, _, msg = ends[-1]
             last, since = f"{t.astimezone(MEXICO):%d/%m %H:%M}", ago(now - t)
             m = re.search(r"errores=(\d+)", msg)
-            result = "con errores" if (m and int(m.group(1)) > 0) or "DIFERENCIAS" in msg else "ok"
+            result = ("con errores" if (m and int(m.group(1)) > 0) or "DIFERENCIAS" in msg
+                      or "resultado=fallo" in msg else "ok")
             if expected is not None and now - t > expected:
                 result = "ATRASADO"
         if result in ("ATRASADO", "con errores", "sin fin") and expected is not None:
